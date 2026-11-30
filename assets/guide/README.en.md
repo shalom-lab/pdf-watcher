@@ -1,6 +1,6 @@
 # pdf-watcher User Guide
 
-Watch a local folder (e.g. Nutstore sync) for new **PDF / DOCX** files, resolve bibliographic metadata via Crossref / PubMed, then create Zotero 10 items and upload attachments through the **Local API**.
+Watch a local folder (e.g. Nutstore sync) for new **PDF / DOCX** files, resolve bibliographic metadata via Crossref / PubMed, then review the destination collection and confirm the import through the **Zotero 10 Local API**.
 
 ## Before you start
 
@@ -11,16 +11,32 @@ Watch a local folder (e.g. Nutstore sync) for new **PDF / DOCX** files, resolve 
 
 ## Everyday use
 
-1. Tray → **Add watch folder** (top-level only; subfolders are not watched)
+1. Tray → **Add folder** (top-level only; subfolders are not watched)
 2. Drop or sync PDF/DOCX into that folder
-3. Wait until the file finishes writing; the app creates the item and attachment
+3. Select **View details** in the notification to check the destination collection and open the document or DOI. Choose **Confirm import** or **Attach to existing item**. Dismissed notifications remain available under **Pending review** in the tray after restart.
 4. Collections: **pdf-watcher → folder name** (if two watches share a basename, names become `parent/folder`)
 
 ## Where metadata comes from
 
-- **Source of truth**: Crossref / PubMed (optional dual check when both DOI and PubMed hits exist)
-- **LLM (optional)**: only helps discover DOI/PMID when regex fails — never used as bibliographic truth
-- Configure `ai` (OpenAI-compatible): set `ai.apiKey` and `ai.enable: true`; point `apiUrl` at any `/v1/chat/completions` endpoint (DeepSeek / OpenAI / etc.)
+- Citation fields come from Crossref or PubMed. A single catalogue match requires supporting evidence in the document. When both catalogues return records, the app cross-checks them.
+- The optional model extracts title and identifier hints from the supplied document. Bibliographic fields come from matching catalogue records. Unresolved imports have a `[待核验]` (needs review) prefix.
+- The app reads the embedded PDF title, identifiers and opening text. For complex layouts, Poppler's optional `pdftotext` on PATH can read the first page locally.
+
+## Configure the model
+
+Both providers use the Responses API for testing and recognition. Model discovery uses a separate `/models` endpoint. Restart the tray app after changing your Windows proxy settings.
+
+Click **Open YAML** at the top right of Settings or choose **Help → Edit YAML** from the tray to open the active `settings.yaml` in Notepad.
+
+Right-click the tray icon and open **Settings → AI models**. Choose **Add** to keep both OpenAI and DeepSeek or several models from the same provider. For each entry, enter its key, select **Fetch models**, choose a model and use **Test model**. Leaving the key blank keeps that entry’s saved key when its provider stays the same.
+
+Select your preferred entry, choose **Set as default**, then **Save settings**. Each document starts with that entry. A timeout, failed request or empty result moves to the next configuration in list order. Each is tried once. Disabled entries and entries without keys are skipped.
+
+When recognition needs AI, the app uploads the original PDF to the selected provider during recognition, before you confirm the Zotero import. DOCX sends up to 3,000 opening characters. Use a file-capable model (deepseek-flash for DeepSeek). Temporary uploads expire after one hour and the app requests deletion after use. **System → Automatically import verified records** applies to newly verified documents.
+
+Use **Library** for the Zotero local API address, default collection and PubMed settings. Restart after changing the local address. Use **Folders** for paths, watch switches and ignored names. **System** includes language, autostart, file stability, queue capacity and the index match window. Zero days includes all indexed imports. All four tabs use settings.yaml. The first launch creates this file with default settings.
+
+Open **Parameter guide** from any settings tab to see its group. Each entry includes the YAML key and explains its effect, such as how the poll interval relates to the stable window or how the index match window affects later attachments.
 
 ## Config and data locations
 
@@ -28,9 +44,9 @@ Everything under the user profile (not next to the exe):
 
 | What | Path |
 |------|------|
-| Config | `%APPDATA%\pdf-watcher\config.yaml` |
+| Config | `%APPDATA%\pdf-watcher\settings.yaml` |
 | Logs | `%APPDATA%\pdf-watcher\logs\` |
-| Ingest index | `%APPDATA%\pdf-watcher\index.db` |
+| Pending reviews and import index | `%APPDATA%\pdf-watcher\index.db` |
 
 - Config is **hot-reloaded**
 - Do **not** hand-edit `collectionId` / `collectionName`
@@ -38,12 +54,12 @@ Everything under the user profile (not next to the exe):
 
 ## Attachments days later
 
-If the index already has the same DOI/PMID (or a long normalized title), a new file is attached under the **existing parent item**. The app only remembers items **it successfully ingested**.
+Within the configured index match window, the app searches its own imports by DOI, PMID or a sufficiently long normalized title. When it finds a unique parent, the review shows the target paper. Select **Attach to existing item** to upload the attachment.
 
 ## FAQ
 
 **Zotero not installed / not running**  
-Watching continues: new files go into a pending queue (not dropped). When Zotero 10 is up with local API enabled (“Zotero: connected”), the queue flushes automatically.
+New files wait in a bounded in-memory queue until Zotero reconnects. Quitting pdf-watcher clears that queue. Files that have already reached **Pending review** are recorded in SQLite and can be reviewed after a restart.
 
 **Still “connected” after closing the window?**  
 Expected: if Zotero stays in the system tray, Local API (`127.0.0.1:23119`) is still up. Fully **Quit** Zotero from its tray icon; then pdf-watcher will show unavailable.
@@ -58,7 +74,7 @@ Enable local API in Zotero Advanced settings.
 Grant Always Allow; `zotero.apiKey` will appear in config.
 
 **Attachment missing in Zotero**  
-Likely an incomplete upload shell — delete the item and drop the file again.
+Check that the original file is still at its recorded path. Open **Pending review** to retry an interrupted import using the existing item and attachment.
 
 **Export Zotero collections**  
 Exports the collection list (path/name/key) and opens it. Daily use still relies on auto `pdf-watcher/folder`; you usually do not need this.

@@ -56,6 +56,28 @@ func New(baseURL string) *Client {
 	}
 }
 
+// ForServer keeps the library header fixed while a confirmed import is in progress.
+func (c *Client) ForServer(id string) (*Client, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id == "" || id != c.ServerID {
+		return nil, fmt.Errorf("Zotero library changed / Zotero 库已切换")
+	}
+	scoped := New(c.BaseURL)
+	scoped.ServerID, scoped.APIKey, scoped.HTTP = id, c.APIKey, c.HTTP
+	scoped.OnPersistAuth = func(server, key string) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.ServerID == server {
+			c.APIKey = key
+			if c.OnPersistAuth != nil {
+				c.OnPersistAuth(server, key)
+			}
+		}
+	}
+	return scoped, nil
+}
+
 func (c *Client) Probe() (serverID string, err error) {
 	// Short timeout: status checks must fail fast when Zotero has quit.
 	httpClient := c.HTTP
@@ -198,7 +220,14 @@ func (c *Client) doWrite(req *http.Request) (*http.Response, error) {
 		if err := c.Authorize(); err != nil {
 			return nil, err
 		}
-		// retry once
+		// Replay the body after authorization.
+		if req.GetBody != nil {
+			body, err := req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+			req.Body = body
+		}
 		c.setCommonHeaders(req, true)
 		return c.HTTP.Do(req)
 	}
@@ -212,12 +241,14 @@ type itemWriteResp []struct {
 	Failed map[string]any `json:"failed"`
 }
 
-func (c *Client) CreateParent(rec meta.Record, collectionID string) (string, error) {
+func (c *Client) CreateParent(key string, rec meta.Record, collectionID string) (string, error) {
 	if err := c.EnsureAuth(); err != nil {
 		return "", err
 	}
 	// ordered JSON: avoid map key shuffle issues on picky local validators
 	type parentItem struct {
+		Key              string              `json:"key"`
+		Version          int                 `json:"version"`
 		ItemType         string              `json:"itemType"`
 		Title            string              `json:"title"`
 		Creators         []map[string]string `json:"creators"`
@@ -227,7 +258,7 @@ func (c *Client) CreateParent(rec meta.Record, collectionID string) (string, err
 		PublicationTitle string              `json:"publicationTitle"`
 		Collections      []string            `json:"collections,omitempty"`
 	}
-	item := parentItem{
+	item := parentItem{Key: key,
 		ItemType:         "journalArticle",
 		Title:            rec.Title,
 		Creators:         creatorsJSON(rec.Creators),
@@ -242,13 +273,15 @@ func (c *Client) CreateParent(rec meta.Record, collectionID string) (string, err
 	return c.postItemsRaw(item)
 }
 
-func (c *Client) CreateAttachment(parentKey, filePath string) (string, error) {
+func (c *Client) CreateAttachment(key, parentKey, filePath string) (string, error) {
 	if err := c.EnsureAuth(); err != nil {
 		return "", err
 	}
 	name := filepath.Base(filePath)
 	// linkMode MUST appear before filename/path-like fields (Zotero validates in order).
 	type attItem struct {
+		Key         string `json:"key"`
+		Version     int    `json:"version"`
 		ItemType    string `json:"itemType"`
 		LinkMode    string `json:"linkMode"`
 		ParentItem  string `json:"parentItem"`
@@ -256,7 +289,7 @@ func (c *Client) CreateAttachment(parentKey, filePath string) (string, error) {
 		ContentType string `json:"contentType"`
 		Filename    string `json:"filename"`
 	}
-	item := attItem{
+	item := attItem{Key: key,
 		ItemType:    "attachment",
 		LinkMode:    "imported_file",
 		ParentItem:  parentKey,
@@ -336,7 +369,7 @@ func (c *Client) postItemsRaw(item any) (string, error) {
 	return "", fmt.Errorf("no successful item: %s", string(body))
 }
 
-func (c *Client) UploadFile(attachmentKey, filePath string) error {
+func (c *Client) UploadFile(attachmentKey, filePath, expectedHash string) error {
 	if err := c.EnsureAuth(); err != nil {
 		return err
 	}
@@ -346,6 +379,9 @@ func (c *Client) UploadFile(attachmentKey, filePath string) error {
 	}
 	sum := md5.Sum(data)
 	md5hex := hex.EncodeToString(sum[:])
+	if md5hex != expectedHash {
+		return fmt.Errorf("source file changed since recognition")
+	}
 	fi, err := os.Stat(filePath)
 	if err != nil {
 		return err

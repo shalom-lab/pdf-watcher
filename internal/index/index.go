@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -25,7 +26,20 @@ type Record struct {
 }
 
 type Store struct {
-	db *sql.DB
+	db            *sql.DB
+	retentionDays atomic.Int64
+}
+
+// Limit recent matches without deleting index rows. Zero allows all previous imports.
+func (s *Store) SetRetentionDays(days int) { s.retentionDays.Store(int64(days)) }
+
+func (s *Store) earliestMatch() int64 {
+	days := s.retentionDays.Load()
+	now := time.Now().Unix()
+	if days <= 0 || days >= now/86400 {
+		return 0
+	}
+	return now - days*86400
 }
 
 func Open(path string) (*Store, error) {
@@ -46,6 +60,10 @@ func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) migrate() error {
 	_, err := s.db.Exec(`
+CREATE TABLE IF NOT EXISTS pending_reviews (
+  id TEXT PRIMARY KEY, server_id TEXT NOT NULL, file_hash TEXT NOT NULL, payload TEXT NOT NULL,
+  UNIQUE(server_id,file_hash)
+);
 CREATE TABLE IF NOT EXISTS ingest_files (
   server_id TEXT NOT NULL,
   file_hash TEXT NOT NULL,
@@ -102,7 +120,7 @@ func (s *Store) ensureColumn(table, col, typ string) error {
 const selectCols = `server_id,file_hash,path,doi,pmid,pmcid,title_norm,IFNULL(family_key,''),item_key,attachment_key,source,ingested_at`
 
 func (s *Store) FindByHash(serverID, hash string) (*Record, error) {
-	return s.scanOne(`SELECT `+selectCols+` FROM ingest_files WHERE server_id=? AND file_hash=?`, serverID, hash)
+	return s.scanOne(`SELECT `+selectCols+` FROM ingest_files WHERE server_id=? AND file_hash=? AND ingested_at>=?`, serverID, hash, s.earliestMatch())
 }
 
 func (s *Store) FindByDOI(serverID, doi string) (*Record, error) {
@@ -140,11 +158,54 @@ func (s *Store) FindByFamilyKey(serverID, familyKey string) (*Record, error) {
 	return s.scanOne(`SELECT `+selectCols+` FROM ingest_files WHERE server_id=? AND family_key=? LIMIT 1`, serverID, familyKey)
 }
 
+// Match only rows with catalogue provenance. Multiple possible parents or conflicting
+// identifiers require a separate item. Older filename and index-only rows are excluded.
+func (s *Store) FindVerifiedParent(serverID string, candidate Record) (*Record, error) {
+	if candidate.DOI == "" && candidate.PMID == "" && candidate.PMCID == "" && candidate.TitleNorm == "" && candidate.FamilyKey == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`SELECT `+selectCols+` FROM ingest_files WHERE server_id=? AND ingested_at>=?
+        AND (source LIKE 'crossref%' OR source LIKE 'pubmed%')
+        AND (doi=? COLLATE NOCASE OR pmid=? OR pmcid=? COLLATE NOCASE OR title_norm=? OR family_key=?)`,
+		serverID, s.earliestMatch(), nullStr(candidate.DOI), nullStr(candidate.PMID), nullStr(candidate.PMCID), nullStr(candidate.TitleNorm), nullStr(candidate.FamilyKey))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var match *Record
+	for rows.Next() {
+		hit, err := scanRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		if match != nil && match.ItemKey != hit.ItemKey {
+			return nil, nil
+		}
+		if differentID(candidate.DOI, hit.DOI) || differentID(candidate.PMID, hit.PMID) || differentID(candidate.PMCID, hit.PMCID) {
+			return nil, nil
+		}
+		// A generic filename stem can only refer to the prior catalogue title.
+		if strings.HasPrefix(candidate.FamilyKey, "stem:") && strings.TrimPrefix(candidate.FamilyKey, "stem:") != hit.TitleNorm {
+			continue
+		}
+		match = hit
+	}
+	return match, rows.Err()
+}
+
+func differentID(a, b string) bool { return a != "" && b != "" && !strings.EqualFold(a, b) }
+
 func (s *Store) Insert(r Record) error {
+	return insertRecord(s.db, r)
+}
+
+func insertRecord(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, r Record) error {
 	if r.IngestedAt == 0 {
 		r.IngestedAt = time.Now().Unix()
 	}
-	_, err := s.db.Exec(`INSERT OR REPLACE INTO ingest_files
+	_, err := db.Exec(`INSERT OR REPLACE INTO ingest_files
 (server_id,file_hash,path,doi,pmid,pmcid,title_norm,family_key,item_key,attachment_key,source,ingested_at)
 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.ServerID, r.FileHash, r.Path, nullStr(r.DOI), nullStr(r.PMID), nullStr(r.PMCID),
@@ -158,7 +219,10 @@ func (s *Store) DeleteByItemKey(serverID, itemKey string) error {
 }
 
 func (s *Store) scanOne(q string, args ...any) (*Record, error) {
-	row := s.db.QueryRow(q, args...)
+	return scanRecord(s.db.QueryRow(q, args...))
+}
+
+func scanRecord(row interface{ Scan(...any) error }) (*Record, error) {
 	var r Record
 	var doi, pmid, pmcid, title, family sql.NullString
 	err := row.Scan(&r.ServerID, &r.FileHash, &r.Path, &doi, &pmid, &pmcid, &title, &family,

@@ -14,13 +14,14 @@ import (
 )
 
 const (
-	maxPDFPages   = 4
-	maxDOCXRunes  = 20000
+	maxPDFPages  = 4
+	maxDOCXRunes = 20000
 )
 
 type Result struct {
-	Text   string
-	Reason string // empty if ok or empty text with reason
+	Title, Subject string // PDF Info fields used as search hints
+	Text           string
+	Reason         string // empty if ok or empty text with reason
 }
 
 func FromFile(path string) Result {
@@ -78,7 +79,7 @@ func CheckMagic(path string) error {
 func fromPDF(path string) (res Result) {
 	defer func() {
 		if r := recover(); r != nil {
-			res = Result{Reason: fmt.Sprintf("pdf panic: %v", r)}
+			res.Reason = fmt.Sprintf("pdf panic: %v", r)
 		}
 	}()
 	f, r, err := pdf.Open(path)
@@ -86,6 +87,9 @@ func fromPDF(path string) (res Result) {
 		return Result{Reason: err.Error()}
 	}
 	defer f.Close()
+	info := r.Trailer().Key("Info")
+	res.Title = info.Key("Title").Text()
+	res.Subject = info.Key("Subject").Text()
 	n := r.NumPage()
 	if n > maxPDFPages {
 		n = maxPDFPages
@@ -105,9 +109,11 @@ func fromPDF(path string) (res Result) {
 	}
 	text := strings.TrimSpace(b.String())
 	if text == "" {
-		return Result{Reason: "pdf empty text"}
+		res.Reason = "pdf empty text"
+		return res
 	}
-	return Result{Text: text}
+	res.Text = text
+	return res
 }
 
 func fromDOCX(path string) Result {

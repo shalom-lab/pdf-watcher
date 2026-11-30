@@ -1,9 +1,11 @@
 package pipeline
 
 import (
-	"errors"
+	"crypto/rand"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"pdf-watcher/internal/index"
 	"pdf-watcher/internal/logx"
 	"pdf-watcher/internal/meta"
+	"pdf-watcher/internal/responses"
 	"pdf-watcher/internal/stable"
 	"pdf-watcher/internal/zotero"
 )
@@ -28,7 +31,6 @@ type Pipeline struct {
 	Log       *logx.Logger
 	Index     *index.Store
 	Zotero    *zotero.Client
-	Resolver  *meta.Resolver
 	Exclusive stable.ExclusiveOpener
 
 	getCfg func() config.Config
@@ -39,8 +41,9 @@ type Pipeline struct {
 
 	sem      chan struct{}
 	queue    chan Job
-	inflight sync.Map // path -> struct{}
-	keyLocks sync.Map // assoc key -> *sync.Mutex
+	inflight sync.Map   // path -> struct{}
+	reviewMu sync.Mutex // serialize confirmation and target revalidation
+	OnReview func(index.Review)
 
 	pausedMu sync.RWMutex
 	paused   bool
@@ -51,12 +54,11 @@ type Pipeline struct {
 	pending   map[string]Job // path -> job; held while Zotero is down
 }
 
-func New(getCfg func() config.Config, log *logx.Logger, idx *index.Store, zc *zotero.Client, res *meta.Resolver, excl stable.ExclusiveOpener) *Pipeline {
-	p := &Pipeline{
+func New(getCfg func() config.Config, log *logx.Logger, idx *index.Store, zc *zotero.Client, excl stable.ExclusiveOpener) *Pipeline {
+	return &Pipeline{
 		Log:       log,
 		Index:     idx,
 		Zotero:    zc,
-		Resolver:  res,
 		Exclusive: excl,
 		getCfg:    getCfg,
 		sem:       make(chan struct{}, 2),
@@ -64,9 +66,12 @@ func New(getCfg func() config.Config, log *logx.Logger, idx *index.Store, zc *zo
 		backoff:   5 * time.Second,
 		pending:   map[string]Job{},
 	}
+}
+
+// Start after the app has installed its notification and status handlers.
+func (p *Pipeline) Start() {
 	go p.loop()
 	go p.probeLoop()
-	return p
 }
 
 func (p *Pipeline) SetPaused(v bool) {
@@ -83,20 +88,13 @@ func (p *Pipeline) Paused() bool {
 
 func (p *Pipeline) ZoteroOK() bool { return p.zoteroOK.Load() }
 
-// RefreshZoteroStatus updates reachability without menu callbacks; flushes pending when up.
-func (p *Pipeline) RefreshZoteroStatus(ok bool) {
-	prev := p.zoteroOK.Swap(ok)
-	if ok && !prev {
-		p.flushPending()
-	}
-}
-
 func (p *Pipeline) setZoteroOK(ok bool) {
 	prev := p.zoteroOK.Swap(ok)
 	if prev == ok {
 		return
 	}
 	if ok {
+		go p.refreshWaiting()
 		p.flushPending()
 	}
 	if p.OnZoteroReachable != nil {
@@ -256,16 +254,32 @@ func (p *Pipeline) process(job Job) {
 		return
 	}
 
-	serverID := p.Zotero.ServerID
-	if serverID == "" {
-		if sid, err := p.Zotero.Probe(); err == nil {
-			serverID = sid
-			p.setZoteroOK(true)
-		} else {
-			p.setZoteroOK(false)
-			p.parkPending(job)
-			return
+	serverID, err := p.Zotero.Probe()
+	if err != nil {
+		p.setZoteroOK(false)
+		p.parkPending(job)
+		return
+	}
+	if exists, err := p.Index.PendingFile(serverID, hash); err != nil {
+		p.Log.Error(path, "review", err.Error())
+		return
+	} else if exists != nil {
+		if exists.Path != path {
+			p.reviewMu.Lock()
+			current, e := p.Index.Review(exists.ID)
+			if e == nil && !current.Started {
+				if _, e := os.Stat(current.Path); os.IsNotExist(e) {
+					current.Path, current.WatchDir, current.CollectionID, current.Revision = path, job.WatchDir, job.CollectionID, rand.Text()
+					current.Destination = nil
+					p.previewCollection(&current)
+					if e = p.Index.UpdateReview(current); e == nil {
+						p.notifyReview(current)
+					}
+				}
+			}
+			p.reviewMu.Unlock()
 		}
+		return
 	}
 
 	if existing, _ := p.Index.FindByHash(serverID, hash); existing != nil {
@@ -280,217 +294,41 @@ func (p *Pipeline) process(job Job) {
 		p.Log.Infof(path, "extract", "chars=%d", len(ex.Text))
 	}
 
-	ids := meta.MergeIDs(meta.ExtractFrontIDs(ex.Text), meta.ExtractIDsFromPath(path))
-	family := meta.FileFamilyKey(path)
-	p.Log.Infof(path, "ids", "doi=%s pmid=%s pmcid=%s family=%s", ids.DOI, ids.PMID, ids.PMCID, family)
-	assocKey := assocLockKey(ids, family)
-	unlock := p.lockKey(assocKey)
-	defer unlock()
-
-	if hit := p.findExisting(serverID, ids, "", family); hit != nil {
-		p.attach(path, hash, hit.ItemKey, meta.Record{DOI: ids.DOI, PMID: ids.PMID, PMCID: ids.PMCID, Source: "index"}, job, serverID, family)
-		return
+	in := meta.ResolveInput{Path: path, Text: ex.Text, Title: ex.Title, Subject: ex.Subject}
+	if strings.EqualFold(filepath.Ext(path), ".pdf") {
+		in.PDFPath = path
+		in.LayoutPage = func() string {
+			page, err := extract.LayoutPage(path)
+			if err != nil {
+				p.Log.Info(path, "layout", err.Error())
+				return ""
+			}
+			p.Log.Infof(path, "layout", "pdftotext first page chars=%d", len([]rune(page)))
+			return page
+		}
 	}
-
-	rec := p.Resolver.ResolveFull(meta.ResolveInput{Path: path, Text: ex.Text})
-	if rec.DOI == "" {
-		rec.DOI = ids.DOI
+	// Take one config snapshot per job so a hot reload cannot change the AI destination mid-request.
+	resolver := meta.Resolver{
+		Crossref: meta.NewCrossref(), PubMed: meta.NewPubMed(cfg.PubMed.Tool, cfg.PubMed.Email, cfg.PubMed.TimeoutSec),
+		OnModelError: func(model string, err error) { p.Log.Warn(path, "ai", fmt.Sprintf("model %q: %v", model, err)) },
 	}
-	if rec.PMID == "" {
-		rec.PMID = ids.PMID
+	for _, profile := range cfg.AI.ActiveProfiles() {
+		client := meta.NewOpenAI(responses.ProviderEndpoint(profile.Provider), profile.APIKey, profile.Model, profile.TimeoutSec)
+		resolver.Models = append(resolver.Models, client)
 	}
-	if rec.PMCID == "" {
-		rec.PMCID = ids.PMCID
+	rec := resolver.ResolveFull(in)
+	r := index.Review{ServerID: serverID, FileHash: hash, Path: path, WatchDir: job.WatchDir, CollectionID: job.CollectionID, Record: rec}
+	if rec.Source == "unverified" && rec.Warn == meta.NoMatch && meta.IsSupplement(path) &&
+		meta.ExtractIDs(ex.Subject+" "+ex.Text) == (meta.IDs{}) {
+		r.LookupFamily = meta.FileFamilyKey(path)
 	}
-	p.Log.Infof(path, "meta", "source=%s title=%q doi=%s pmid=%s", rec.Source, rec.Title, rec.DOI, rec.PMID)
 	if rec.Warn != "" {
 		p.Log.Warn(path, "meta", rec.Warn)
 	}
-
-	titleNorm := ""
-	if meta.CanMatchByTitle(rec.Title, rec.Source) {
-		titleNorm = meta.NormalizeTitle(rec.Title)
+	p.Log.Infof(path, "meta", "source=%s title=%q doi=%s", rec.Source, rec.Title, rec.DOI)
+	if err := p.stageReview(r, cfg.System.AutoVerified); err != nil {
+		p.Log.Error(path, "review", err.Error())
 	}
-	if family == "" {
-		family = meta.IndexFamilyKey(path, rec.Title)
-	}
-	if hit := p.findExisting(serverID, ids, titleNorm, family); hit != nil {
-		p.attach(path, hash, hit.ItemKey, rec, job, serverID, family)
-		return
-	}
-
-	// create new
-	coll, err := p.resolveCollection(job, cfg)
-	if err != nil {
-		p.handleZErr(path, "collection", err, job)
-		return
-	}
-	parentKey, err := p.Zotero.CreateParent(rec, coll)
-	if err != nil {
-		p.handleZErr(path, "create_parent", err, job)
-		return
-	}
-	attKey, err := p.Zotero.CreateAttachment(parentKey, path)
-	if err != nil {
-		p.handleZErr(path, "create_att", err, job)
-		return
-	}
-	if err := p.Zotero.UploadFile(attKey, path); err != nil {
-		_ = p.Zotero.DeleteItem(attKey) // avoid empty attachment shell in Zotero
-		p.handleZErr(path, "upload", err, job)
-		return
-	}
-	_ = p.Index.Insert(index.Record{
-		ServerID: serverID, FileHash: hash, Path: path,
-		DOI: rec.DOI, PMID: rec.PMID, PMCID: rec.PMCID,
-		TitleNorm: titleNorm, FamilyKey: family, ItemKey: parentKey, AttachmentKey: attKey, Source: rec.Source,
-	})
-	p.Log.Infof(path, "done", "action=create item=%s att=%s source=%s coll=%s family=%s", parentKey, attKey, rec.Source, coll, family)
-}
-
-func (p *Pipeline) resolveCollection(job Job, cfg config.Config) (string, error) {
-	if job.CollectionID != "" {
-		return job.CollectionID, nil
-	}
-	if wd, ok := config.FindWatchDir(cfg.WatchDirs, job.WatchDir); ok {
-		if wd.CollectionID != "" {
-			return wd.CollectionID, nil
-		}
-		name := wd.CollectionName
-		if name == "" {
-			name = "inbox"
-		}
-		key, err := p.Zotero.EnsureChildCollection(name)
-		if err != nil {
-			return "", err
-		}
-		if p.PersistCollectionID != nil {
-			p.PersistCollectionID(job.WatchDir, name, key)
-		}
-		return key, nil
-	}
-	if job.WatchDir != "" {
-		key, err := p.Zotero.EnsureChildCollection(filepath.Base(job.WatchDir))
-		if err != nil {
-			return "", err
-		}
-		return key, nil
-	}
-	return cfg.Zotero.DefaultCollectionID, nil
-}
-
-func (p *Pipeline) attach(path, hash, parentKey string, rec meta.Record, job Job, serverID, family string) {
-	if coll, err := p.resolveCollection(job, p.getCfg()); err == nil && coll != "" {
-		_ = p.Zotero.AddItemToCollection(parentKey, coll)
-	}
-	attKey, err := p.Zotero.CreateAttachment(parentKey, path)
-	if err != nil {
-		var we *zotero.WriteError
-		if errors.As(err, &we) && we.Status == 404 {
-			_ = p.Index.DeleteByItemKey(serverID, parentKey)
-			p.Log.Warn(path, "attach", "parent 404; index cleared — drop file again to recreate")
-			return
-		}
-		p.Log.Error(path, "attach", err.Error())
-		return
-	}
-	if err := p.Zotero.UploadFile(attKey, path); err != nil {
-		_ = p.Zotero.DeleteItem(attKey)
-		p.Log.Error(path, "upload", err.Error())
-		return
-	}
-	titleNorm := ""
-	if meta.CanMatchByTitle(rec.Title, rec.Source) {
-		titleNorm = meta.NormalizeTitle(rec.Title)
-	}
-	if family == "" {
-		family = meta.IndexFamilyKey(path, rec.Title)
-	}
-	_ = p.Index.Insert(index.Record{
-		ServerID: serverID, FileHash: hash, Path: path,
-		DOI: rec.DOI, PMID: rec.PMID, PMCID: rec.PMCID,
-		TitleNorm: titleNorm, FamilyKey: family, ItemKey: parentKey, AttachmentKey: attKey, Source: rec.Source,
-	})
-	p.Log.Infof(path, "done", "action=attach item=%s att=%s source=%s family=%s", parentKey, attKey, rec.Source, family)
-}
-
-func (p *Pipeline) findExisting(serverID string, ids meta.IDs, titleNorm, family string) *index.Record {
-	if ids.DOI != "" {
-		if r, _ := p.Index.FindByDOI(serverID, ids.DOI); r != nil {
-			return r
-		}
-	}
-	if ids.PMID != "" {
-		if r, _ := p.Index.FindByPMID(serverID, ids.PMID); r != nil {
-			return r
-		}
-	}
-	if ids.PMCID != "" {
-		if r, _ := p.Index.FindByPMCID(serverID, ids.PMCID); r != nil {
-			return r
-		}
-	}
-	if family != "" {
-		if r, _ := p.Index.FindByFamilyKey(serverID, family); r != nil {
-			return r
-		}
-	}
-	if titleNorm != "" {
-		if r, _ := p.Index.FindByTitleNorm(serverID, titleNorm); r != nil {
-			return r
-		}
-	}
-	return nil
-}
-
-func (p *Pipeline) handleZErr(path, stage string, err error, job Job) {
-	var we *zotero.WriteError
-	if errors.As(err, &we) {
-		if we.Denied {
-			p.Log.Error(path, stage, "denied")
-			return
-		}
-		if we.Status == 429 {
-			p.Log.Warn(path, stage, "429; requeue")
-			time.AfterFunc(30*time.Second, func() { p.Enqueue(job) })
-			return
-		}
-	}
-	if err.Error() == "one-shot key; need Always Allow" {
-		p.Log.Error(path, stage, "need Always Allow")
-		return
-	}
-	// connectivity — keep file parked until Zotero is back
-	if _, perr := p.Zotero.Probe(); perr != nil {
-		p.setZoteroOK(false)
-		p.Log.Warn(path, stage, fmt.Sprintf("%v; park until Zotero up: %v", err, perr))
-		p.parkPending(job)
-		return
-	}
-	p.Log.Error(path, stage, err.Error())
-}
-
-func assocLockKey(ids meta.IDs, family string) string {
-	if ids.DOI != "" {
-		return "doi:" + ids.DOI
-	}
-	if ids.PMID != "" {
-		return "pmid:" + ids.PMID
-	}
-	if ids.PMCID != "" {
-		return "pmcid:" + ids.PMCID
-	}
-	if family != "" {
-		return "fam:" + family
-	}
-	return "path"
-}
-
-func (p *Pipeline) lockKey(key string) func() {
-	v, _ := p.keyLocks.LoadOrStore(key, &sync.Mutex{})
-	m := v.(*sync.Mutex)
-	m.Lock()
-	return m.Unlock
 }
 
 func ExtOK(path string) bool {

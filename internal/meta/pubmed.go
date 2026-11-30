@@ -12,9 +12,9 @@ import (
 )
 
 type PubMedClient struct {
-	HTTP       *http.Client
-	Tool       string
-	Email      string
+	HTTP  *http.Client
+	Tool  string
+	Email string
 }
 
 func NewPubMed(tool, email string, timeoutSec int) *PubMedClient {
@@ -28,9 +28,10 @@ func NewPubMed(tool, email string, timeoutSec int) *PubMedClient {
 	}
 }
 
-func (c *PubMedClient) byQuery(db, term string) (Record, error) {
+func (c *PubMedClient) byQuery(term string) (Record, error) {
 	q := url.Values{}
-	q.Set("db", db)
+	q.Set("db", "pubmed")
+	q.Set("retmax", "2")
 	q.Set("term", term)
 	q.Set("retmode", "json")
 	q.Set("tool", c.Tool)
@@ -44,6 +45,9 @@ func (c *PubMedClient) byQuery(db, term string) (Record, error) {
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		return Record{}, fmt.Errorf("pubmed search %d", resp.StatusCode)
+	}
 	var sr struct {
 		ESearchResult struct {
 			IDList []string `json:"idlist"`
@@ -52,8 +56,11 @@ func (c *PubMedClient) byQuery(db, term string) (Record, error) {
 	if err := json.Unmarshal(body, &sr); err != nil {
 		return Record{}, err
 	}
-	if len(sr.ESearchResult.IDList) == 0 {
-		return Record{}, fmt.Errorf("pubmed no hit")
+	if len(sr.ESearchResult.IDList) > 1 {
+		return Record{}, errAmbiguous
+	}
+	if len(sr.ESearchResult.IDList) != 1 {
+		return Record{}, fmt.Errorf("pubmed search requires a unique hit")
 	}
 	return c.Summary(sr.ESearchResult.IDList[0])
 }
@@ -63,12 +70,32 @@ func (c *PubMedClient) ByPMID(pmid string) (Record, error) {
 }
 
 func (c *PubMedClient) ByDOI(doi string) (Record, error) {
-	return c.byQuery("pubmed", doi+"[DOI]")
+	return c.byQuery(doi + "[AID]")
 }
 
 func (c *PubMedClient) ByPMCID(pmcid string) (Record, error) {
-	pmcid = strings.TrimPrefix(strings.ToUpper(pmcid), "PMC")
-	return c.byQuery("pmc", "PMC"+pmcid)
+	q := url.Values{"ids": {pmcid}, "format": {"json"}, "tool": {c.Tool}, "email": {c.Email}}
+	resp, err := c.HTTP.Get("https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/?" + q.Encode())
+	if err != nil {
+		return Record{}, err
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Records []struct {
+			PMCID string
+			PMID  json.Number
+		}
+	}
+	if resp.StatusCode != 200 {
+		return Record{}, fmt.Errorf("pmc id converter %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return Record{}, err
+	}
+	if len(out.Records) != 1 || !strings.EqualFold(out.Records[0].PMCID, pmcid) || out.Records[0].PMID == "" {
+		return Record{}, fmt.Errorf("no PMC to PMID mapping")
+	}
+	return c.ByPMID(out.Records[0].PMID.String())
 }
 
 func (c *PubMedClient) Summary(pmid string) (Record, error) {
@@ -95,17 +122,23 @@ func (c *PubMedClient) Summary(pmid string) (Record, error) {
 
 func parsePubmedXML(data []byte, pmid string) (Record, error) {
 	type Author struct {
-		LastName string `xml:"LastName"`
-		ForeName string `xml:"ForeName"`
+		LastName       string `xml:"LastName"`
+		ForeName       string `xml:"ForeName"`
 		CollectiveName string `xml:"CollectiveName"`
 	}
 	type Article struct {
-		ArticleTitle string `xml:"ArticleTitle"`
+		ArticleTitle xmlText `xml:"ArticleTitle"`
 		Abstract     struct {
-			AbstractText []string `xml:"AbstractText"`
+			AbstractText []xmlText `xml:"AbstractText"`
 		} `xml:"Abstract"`
+		Year        string `xml:"ArticleDate>Year"`
+		ELocationID []struct {
+			EIdType string `xml:"EIdType,attr"`
+			Value   string `xml:",chardata"`
+		} `xml:"ELocationID"`
 		Journal struct {
-			Title string `xml:"Title"`
+			IssueYear string `xml:"JournalIssue>PubDate>Year"`
+			Title     string `xml:"Title"`
 		} `xml:"Journal"`
 		AuthorList struct {
 			Author []Author `xml:"Author"`
@@ -114,22 +147,14 @@ func parsePubmedXML(data []byte, pmid string) (Record, error) {
 	type Medline struct {
 		PMID    string  `xml:"PMID"`
 		Article Article `xml:"Article"`
-		ArticleDate struct {
-			Year  string `xml:"Year"`
-			Month string `xml:"Month"`
-			Day   string `xml:"Day"`
-		} `xml:"ArticleDate"`
-		DateCompleted struct {
-			Year string `xml:"Year"`
-		} `xml:"DateCompleted"`
-		ELocationID []struct {
-			EIdType string `xml:"EIdType,attr"`
-			Value   string `xml:",chardata"`
-		} `xml:"ELocationID"`
 	}
 	type pubmedArticleSet struct {
 		XMLName xml.Name `xml:"PubmedArticleSet"`
 		Items   []struct {
+			IDs []struct {
+				Type  string `xml:"IdType,attr"`
+				Value string `xml:",chardata"`
+			} `xml:"PubmedData>ArticleIdList>ArticleId"`
 			Medline Medline `xml:"MedlineCitation"`
 		} `xml:"PubmedArticle"`
 	}
@@ -141,20 +166,29 @@ func parsePubmedXML(data []byte, pmid string) (Record, error) {
 		return Record{}, fmt.Errorf("pubmed empty")
 	}
 	m := set.Items[0].Medline
-	rec := Record{Source: "pubmed", PMID: pmid}
-	rec.Title = strings.TrimSpace(m.Article.ArticleTitle)
-	rec.PublicationTitle = m.Article.Journal.Title
-	if len(m.Article.Abstract.AbstractText) > 0 {
-		rec.AbstractNote = strings.Join(m.Article.Abstract.AbstractText, " ")
+	if m.PMID != pmid {
+		return Record{}, fmt.Errorf("pubmed returned unexpected PMID")
 	}
-	if m.ArticleDate.Year != "" {
-		rec.Date = m.ArticleDate.Year
-	} else if m.DateCompleted.Year != "" {
-		rec.Date = m.DateCompleted.Year
+	rec := Record{Source: "pubmed", PMID: m.PMID, Title: strings.TrimSpace(string(m.Article.ArticleTitle)), PublicationTitle: m.Article.Journal.Title, Date: m.Article.Year}
+	if rec.Date == "" {
+		rec.Date = m.Article.Journal.IssueYear
 	}
-	for _, e := range m.ELocationID {
-		if strings.EqualFold(e.EIdType, "doi") {
+	var abstract []string
+	for _, t := range m.Article.Abstract.AbstractText {
+		abstract = append(abstract, string(t))
+	}
+	rec.AbstractNote = strings.Join(abstract, " ")
+	for _, e := range m.Article.ELocationID {
+		if e.EIdType == "doi" {
 			rec.DOI = strings.TrimSpace(e.Value)
+		}
+	}
+	for _, id := range set.Items[0].IDs {
+		switch id.Type {
+		case "doi":
+			rec.DOI = strings.TrimSpace(id.Value)
+		case "pmc":
+			rec.PMCID = strings.TrimSpace(id.Value)
 		}
 	}
 	for _, a := range m.Article.AuthorList.Author {
@@ -164,7 +198,7 @@ func parsePubmedXML(data []byte, pmid string) (Record, error) {
 		} else {
 			cr.LastName = a.LastName
 			cr.FirstName = a.ForeName
-			if looksChineseName(cr.LastName+cr.FirstName) {
+			if looksChineseName(cr.LastName + cr.FirstName) {
 				cr.LastName = strings.TrimSpace(cr.LastName + cr.FirstName)
 				cr.FirstName = ""
 			}
@@ -175,4 +209,27 @@ func parsePubmedXML(data []byte, pmid string) (Record, error) {
 		return Record{}, fmt.Errorf("pubmed empty title")
 	}
 	return rec, nil
+}
+
+// PubMed titles can contain inline italics, superscripts and subscripts.
+type xmlText string
+
+func (t *xmlText) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	var b strings.Builder
+	for depth := 1; depth > 0; {
+		tok, err := d.Token()
+		if err != nil {
+			return err
+		}
+		switch v := tok.(type) {
+		case xml.StartElement:
+			depth++
+		case xml.EndElement:
+			depth--
+		case xml.CharData:
+			b.Write(v)
+		}
+	}
+	*t = xmlText(b.String())
+	return nil
 }

@@ -2,10 +2,14 @@ package zotero
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"slices"
+	"strings"
 )
 
 const RootCollectionName = "pdf-watcher"
@@ -14,6 +18,50 @@ type Collection struct {
 	Key    string
 	Name   string
 	Parent string
+}
+
+// Resolve the selected key and its ancestors directly, including collections
+// that would fall outside the first page of the library collection list.
+func (c *Client) CollectionPath(ctx context.Context, key string) (string, error) {
+	var parts []string
+	seen := map[string]bool{}
+	for key != "" {
+		if seen[key] {
+			return "", fmt.Errorf("cycle in Zotero collection hierarchy")
+		}
+		seen[key] = true
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/users/0/collections/"+url.PathEscape(key), nil)
+		if err != nil {
+			return "", err
+		}
+		c.setCommonHeaders(req, false)
+		resp, err := c.HTTP.Do(req)
+		if err != nil {
+			return "", err
+		}
+		var wrap struct {
+			Data struct {
+				Name             string
+				ParentCollection any
+			}
+		}
+		if resp.StatusCode != 200 || (resp.Header.Get("Zotero-Server-ID") != "" && resp.Header.Get("Zotero-Server-ID") != c.ServerID) {
+			resp.Body.Close()
+			return "", fmt.Errorf("cannot read collection %s (HTTP %d)", key, resp.StatusCode)
+		}
+		err = json.NewDecoder(resp.Body).Decode(&wrap)
+		resp.Body.Close()
+		if err != nil {
+			return "", err
+		}
+		if wrap.Data.Name == "" {
+			return "", fmt.Errorf("missing collection name")
+		}
+		parts = append(parts, wrap.Data.Name)
+		key, _ = wrap.Data.ParentCollection.(string)
+	}
+	slices.Reverse(parts)
+	return strings.Join(parts, " / "), nil
 }
 
 func (c *Client) ListCollectionsParsed() ([]Collection, error) {

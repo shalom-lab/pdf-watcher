@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>pdf-watcher · 设置</title>
+  <link rel="stylesheet" href="/settings.css">
+  <script defer src="/settings.js"></script>
+</head>
+<body>
+<main>
+  <header><span class="eye" aria-hidden="true"></span><b>pdf-watcher</b></header>
+  <div class="heading">
+    <h1 data-en="Settings">程序设置</h1>
+    <button type="button" class="secondary" id="openYaml" data-en="Open YAML">打开 YAML</button>
+  </div>
+  <nav role="tablist" aria-label="Settings">
+    <button type="button" role="tab" id="tab-ai" aria-controls="panel-ai" aria-selected="true" tabindex="0" data-en="AI models">模型服务</button>
+    <button type="button" role="tab" id="tab-library" aria-controls="panel-library" aria-selected="false" tabindex="-1" data-en="Library">文献服务</button>
+    <button type="button" role="tab" id="tab-folders" aria-controls="panel-folders" aria-selected="false" tabindex="-1" data-en="Folders">监听目录</button>
+    <button type="button" role="tab" id="tab-system" aria-controls="panel-system" aria-selected="false" tabindex="-1" data-en="System">系统设置</button>
+    <button type="button" role="tab" id="tab-guide" aria-controls="panel-guide" aria-selected="false" tabindex="-1" data-en="Parameter guide">参数说明</button>
+  </nav>
+  <form id="settings" novalidate>
+    <fieldset id="fields" disabled>
+      <section role="tabpanel" id="panel-ai" aria-labelledby="tab-ai" >
+        <div class="heading"><h2 data-en="Model connection">模型连接</h2><label class="inline"><input id="enabled" type="checkbox" ><span data-en="Enable AI">启用 AI</span></label></div>
+        <p data-en="The default model runs first. If it fails, enabled alternatives are tried in list order. Citation fields come from Crossref or PubMed.">优先使用默认模型。调用失败后，按列表顺序尝试其他已启用的配置。引用字段取自 Crossref 或 PubMed。</p>
+        <label><span data-en="Model configurations">模型配置</span><select id="profileSelect"></select></label>
+        <div class="profile-actions">
+          <button type="button" class="secondary" id="addProfile" data-en="Add">添加配置</button>
+          <button type="button" class="secondary" id="defaultProfile" data-en="Set as default">设为默认</button>
+          <button type="button" class="link" id="removeProfile" data-en="Remove">删除配置</button>
+        </div>
+        <p data-en="AI reads the entire PDF attachment. DOCX uses opening text.">AI 读取完整 PDF 附件，DOCX 使用开头文本。</p>
+        <fieldset id="profileEditor">
+        <label class="inline"><input id="profileEnabled" type="checkbox"><span data-en="Enable this configuration">启用此配置</span></label>
+        <label><span data-en="Provider">服务商</span><select id="provider"><option value="openai">OpenAI</option><option value="deepseek">DeepSeek</option></select></label>
+        <label><span data-en="API key">API 密钥</span><input id="key" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="keyState"></label>
+        <div class="keyline"><small id="keyState"></small><label class="inline"><input id="clearKey" type="checkbox" ><span data-en="Clear saved key">清除已存密钥</span></label></div>
+        <div class="model-row"><label><span data-en="Model">模型</span><select id="model" required></select></label>
+          <button type="button" class="secondary" id="getModels" data-en="Fetch models">获取模型</button><button type="button" class="secondary" id="test" data-en="Test model">测试连接</button>
+        </div>
+        <small id="probeStatus" role="status" data-en="The connection test sends a short text request to the selected model.">测试会向所选模型发送一条简短文本。</small>
+        <div class="row">
+          <label><span data-en="Timeout (seconds)">超时（秒）</span><input id="timeout" type="number" min="1" step="1" required></label>
+        </div>
+        </fieldset>
+      </section>
+      <section role="tabpanel" id="panel-library" aria-labelledby="tab-library" hidden>
+        <h2>Zotero</h2>
+        <label><span data-en="Local API URL">本地 API 地址</span><input id="localURL" type="url" required aria-describedby="urlNote"></label>
+        <small id="urlNote" data-en="Restart pdf-watcher after changing the local address.">更改本机地址后，请重启 pdf-watcher。</small>
+        <label><span data-en="Default collection ID">默认文集 ID</span><input id="defaultCollection" type="text" spellcheck="false"></label>
+        <p><span data-en="Server ID">服务端 ID</span> <code id="serverID"></code> · <span id="authorization"></span></p>
+        <h2 class="subhead">PubMed</h2>
+        <div class="row"><label><span data-en="Tool name">工具名称</span><input id="tool" type="text" required></label><label><span data-en="Timeout (seconds)">超时（秒）</span><input id="pubTimeout" type="number" min="1" step="1" required></label></div>
+        <label><span data-en="Contact email (optional)">联系邮箱（选填）</span><input id="email" type="email" ></label>
+      </section>
+      <section role="tabpanel" id="panel-folders" aria-labelledby="tab-folders" hidden>
+        <div class="heading"><h2 data-en="Watch folders">监听目录</h2><button type="button" class="secondary" id="addFolder" data-en="Add folder">添加目录</button></div>
+        <p data-en="Enter a local folder path. Zotero collection names and keys are managed automatically.">填写本地文件夹路径。文集名称和 ID 由程序自动维护。</p>
+        <div id="folderList"></div>
+        <small id="noFolders" data-en="No folders configured.">还没有监听目录。</small>
+      </section>
+      <section role="tabpanel" id="panel-system" aria-labelledby="tab-system" hidden>
+        <div class="heading"><h2 data-en="General">常规</h2><label class="inline"><input id="autoStart" type="checkbox" ><span data-en="Start at sign-in">开机自启</span></label></div>
+        <label class="inline"><input id="autoVerified" type="checkbox"><span data-en="Automatically import verified records">已核验文献自动入库</span></label>
+        <label><span data-en="Interface language">界面语言</span><select id="language"><option value="" data-en="System default">跟随系统</option><option value="zh-CN">中文</option><option value="en">English</option></select></label>
+        <h2 class="subhead" data-en="File processing">文件处理</h2>
+        <div class="row"><label><span data-en="Stable window (ms)">写稳等待（毫秒）</span><input id="stableWait" type="number" min="1" step="1" required></label><label><span data-en="Poll interval (ms)">检测间隔（毫秒）</span><input id="stablePoll" type="number" min="1" step="1" required></label></div>
+        <div class="row"><label><span data-en="Wait timeout (ms)">等待上限（毫秒）</span><input id="stableTimeout" type="number" min="1" step="1" required></label><label><span data-en="Queue capacity">队列上限</span><input id="maxQueue" type="number" min="1" step="1" required></label></div>
+        <label><span data-en="Index match window (days)">索引匹配天数</span><input id="retention" type="number" min="0" step="1" required></label>
+        <small data-en="0 includes all indexed imports. Shorter windows can cause older files to be imported again.">0 表示匹配全部入库历史。缩短窗口后，较早的文件可能再次入库。</small>
+      </section>
+      <section role="tabpanel" id="panel-guide" aria-labelledby="tab-guide" hidden>
+        <details id="guide-ai" name="parameter-group" open>
+          <summary data-en="AI models">模型服务</summary>
+          <dl>
+            <div>
+              <dt><span data-en="Configurations and default">多组配置与默认项</span> <code>ai.profiles</code> <code>ai.defaultProfile</code></dt>
+              <dd data-en="All entries under ai.profiles have their own provider, key, model and timeout. Choose an entry, set it as default and save. Each document starts with that default. On timeout, request failure or an empty result, the app tries the other entries in list order, once each.">所有模型配置都保存在 ai.profiles 列表中。每项单独保存服务商、密钥、模型和超时。选中一项，点「设为默认」并保存。每份文献先用默认项，遇到超时、请求失败或空结果，再按列表顺序尝试其他配置，每项最多一次。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Configuration ID and availability">配置标识与启停</span> <code>ai.profiles[].id</code> <code>ai.profiles[].enable</code></dt>
+              <dd data-en="An ID identifies a saved configuration even when multiple entries use the same provider. The app assigns this ID. It skips disabled entries and entries with no key, including the default. Turning off Enable AI skips the entire list.">即使多项使用同一家服务商，程序也会通过自动分配的 ID 区分各自的密钥。停用或未填密钥的配置会被跳过，默认项也一样。「启用 AI」是整组配置的总开关。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Enable AI">启用 AI</span> <code>ai.enable</code></dt>
+              <dd data-en="When local clues are insufficient, the model helps identify the title, DOI or PubMed ID (PMID). Verified citation fields come from Crossref or PubMed. With AI off, the app can still look up local clues in these catalogues.">本地线索不足时，模型帮助辨认标题、DOI 或 PubMed 编号（PMID）。引用字段来自核验过的 Crossref 或 PubMed 记录。关闭 AI 后，程序仍能用本地提取的线索查询题录库。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Provider and API key">服务商与密钥</span> <code>ai.profiles[].provider</code> <code>ai.profiles[].apiKey</code></dt>
+              <dd data-en="The provider determines which Responses API receives the request. Leave the key blank to keep the saved key for the same provider. Enter the new provider’s key when switching.">服务商决定请求发往哪个 Responses API。使用同一家服务商时，密钥框留空会保留已存密钥。切换服务商后，要填入新服务商的密钥。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Model and connection test">模型与测试连接</span> <code>ai.profiles[].model</code></dt>
+              <dd data-en="Fetch models lists models visible to the current key. Test model sends a short text request with the key and model in the form. For PDF recognition, select a model that accepts files.">「获取模型」列出当前密钥可见的模型。「测试连接」用表单里的密钥和所选模型发送一条简短文本。识别 PDF 还需选择支持文件输入的模型。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Send to model">发送内容</span> </dt>
+              <dd data-en="When AI assistance is needed, the full original PDF goes to the selected provider. DOCX uses up to 3,000 opening characters.">需要模型辅助时，完整 PDF 原件会发送给所选服务商。DOCX 使用开头最多 3,000 字。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Model timeout (seconds)">模型超时（秒）</span> <code>ai.profiles[].timeoutSec</code></dt>
+              <dd data-en="Maximum wait for one model recognition request, 30 seconds by default. Fetch models and Test model use the same value, capped at 120 seconds.">每次模型识别请求最多等待多久，默认 30 秒。设置页获取模型和测试连接也使用这个值，最长等待 120 秒。</dd>
+            </div>
+          </dl>
+        </details>
+        <details id="guide-library" name="parameter-group">
+          <summary data-en="Library">文献服务</summary>
+          <dl>
+            <div>
+              <dt><span data-en="Zotero local API URL">Zotero 本地 API 地址</span> <code>zotero.localApiUrl</code></dt>
+              <dd data-en="The app writes items and attachments to the Zotero instance at this local address. The default is http://127.0.0.1:23119/api. Restart pdf-watcher after saving a new address.">程序通过此地址向本机 Zotero 写入条目和附件。默认地址是 http://127.0.0.1:23119/api。修改并保存后需重启 pdf-watcher。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Default collection ID">默认文集 ID</span> <code>zotero.defaultCollectionId</code></dt>
+              <dd data-en="Used only when a task has neither an assigned collection nor a source folder. Watched folders use their own mapping, so this can usually stay blank. If needed, enter the Zotero collection key.">只有任务既没有指定文集、也没有来源目录时才使用这个值。普通监听目录按自己的映射归档，通常可以留空。需要填写时，请使用 Zotero 文集的 key。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Server ID and authorization">服务端 ID 与授权</span> <code>zotero.serverId</code> <code>zotero.apiKey</code></dt>
+              <dd data-en="The server ID identifies the connected Zotero instance. On the first write, choose Always Allow in Zotero to save the write key and show Authorized. The app maintains both values.">服务端 ID 用来识别当前连接的 Zotero。首次写入时，在 Zotero 的授权框选择 Always Allow，程序会保存写入密钥并显示「已授权」。这两个值由程序维护。</dd>
+            </div>
+            <div>
+              <dt><span data-en="PubMed tool name and contact email">PubMed 工具名称与联系邮箱</span> <code>pubmed.tool</code> <code>pubmed.email</code></dt>
+              <dd data-en="The tool name identifies the application making PubMed requests and defaults to pdf-watcher. Email is optional. If supplied, it is sent to NCBI as a contact for those requests.">查询 PubMed 时，工具名称标识发起请求的程序，默认 pdf-watcher。邮箱可留空，填写后会随查询发送给 NCBI，作为请求方的联系方式。</dd>
+            </div>
+            <div>
+              <dt><span data-en="PubMed timeout (seconds)">PubMed 超时（秒）</span> <code>pubmed.timeoutSec</code></dt>
+              <dd data-en="Maximum wait for each PubMed or PMC request, 30 seconds by default. A lookup may search and then fetch a record, with a separate timeout for each request.">一次 PubMed 或 PMC 网络请求的等待上限，默认 30 秒。一次查询可能先搜索再读取记录，每个请求单独计时。</dd>
+            </div>
+          </dl>
+        </details>
+        <details id="guide-folders" name="parameter-group">
+          <summary data-en="Folders">监听目录</summary>
+          <dl>
+            <div>
+              <dt><span data-en="Folder path and watch switch">目录路径与启用监听</span> <code>watchDirs[].path</code> <code>watchDirs[].enable</code></dt>
+              <dd data-en="Enter the path of a folder with full local copies, such as a standard Nutstore sync folder. The app watches PDF and DOCX files directly in that folder. Pausing keeps the folder configured. Resuming processes new file events.">填写本机已有完整文件的目录路径，例如坚果云标准同步文件夹。程序监听该目录本层的 PDF 和 DOCX。暂停后，该目录的配置会保留，恢复时从新的文件事件开始处理。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Ignored names">忽略名称</span> <code>watchDirs[].ignoreNames</code></dt>
+              <dd data-en="Enter one complete file or folder name per line. Each path component is compared case-insensitively. For example, draft.pdf also skips Draft.PDF. An asterisk is treated literally.">每行填一个完整的文件名或目录名，按路径的各段匹配，忽略大小写。例如填 draft.pdf 也会跳过 Draft.PDF。星号会当作普通字符。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Folder’s Zotero collection">目录对应的文集</span> <code>watchDirs[].collectionName</code> <code>watchDirs[].collectionId</code></dt>
+              <dd data-en="The name labels the child collection under pdf-watcher. The ID points to the actual Zotero collection. If A/test and B/test are both enabled, the app includes their parent folder names to distinguish them. It maintains both fields.">名称决定 pdf-watcher 文集下的子文集显示名，ID 指向实际文集。若同时启用 A/test 和 B/test，程序用父目录名区分它们。两个字段均由程序维护。</dd>
+            </div>
+          </dl>
+        </details>
+        <details id="guide-system" name="parameter-group">
+          <summary data-en="System">系统设置</summary>
+          <dl>
+            <div><dt><span data-en="Review before import">入库确认</span> <code>system.autoVerified</code></dt>
+              <dd data-en="Off by default. Review each file from the tray before writing to Zotero. When enabled, new records verified by Crossref or PubMed can be imported automatically. Existing pending reviews and unresolved files still require confirmation.">默认逐件确认。启用后，新识别且经 Crossref 或 PubMed 核验的文件可自动入库。已有待确认记录和未核验文件仍由你确认。</dd></div>
+            <div>
+              <dt><span data-en="Interface language and start at sign-in">界面语言与开机自启</span> <code>ui.language</code> <code>system.autoStart</code></dt>
+              <dd data-en="System default selects Chinese or English based on the Windows display language. Start at sign-in launches the tray app when the current user signs in to Windows.">「跟随系统」按 Windows 界面语言显示中文或英文。开机自启让程序在当前用户登录 Windows 时启动。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Poll interval (ms)">检测间隔（毫秒）</span> <code>system.stablePollMs</code></dt>
+              <dd data-en="Time between checks of a file’s size and modification time. The default of 500 ms checks the file every half second.">两次检查文件大小和修改时间之间的间隔。默认 500 毫秒，即每半秒检查一次。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Stable window (ms)">写稳等待（毫秒）</span> <code>system.stableWaitMs</code></dt>
+              <dd data-en="By default, size and modification time must stay steady for 3,000 ms before the app tries to open the file exclusively. A detected change during copying restarts this window.">默认要求大小和修改时间连续 3,000 毫秒保持稳定，然后尝试独占打开文件。复制过程中只要检测到变化，就会重新计时。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Wait timeout (ms)">等待上限（毫秒）</span> <code>system.stableTimeoutMs</code></dt>
+              <dd data-en="Total time allowed for one file to finish writing and become available. The default is 120,000 ms, or 2 minutes. If the file is still unavailable, the app skips this attempt and logs the timeout.">单个文件等待写完并解除占用的总时限。默认 120,000 毫秒，即 2 分钟。到时仍未就绪，会跳过本次处理并记录日志。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Queue capacity">队列上限</span> <code>system.maxQueue</code></dt>
+              <dd data-en="The default queue limit is 200 waiting tasks, with up to two tasks running at once. While Zotero is offline, pending tasks stay in memory. A full queue skips and logs new tasks. After a restart, pending files need a new file event.">默认最多排队 200 个任务，同时最多处理 2 个。Zotero 离线时，待处理任务暂存在内存中，队列满后，新任务会被跳过并记日志。重启后需要重新触发未处理文件。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Index match window (days)">索引匹配天数</span> <code>index.retentionDays</code></dt>
+              <dd data-en="Duplicate checks and later attachments use this app’s index, measured from import time. Zero includes all history. With 30 days, a 40-day-old record is outside the window and a supplement may create a separate item. Changing the window preserves index entries and Zotero items.">去重和后补附件时，按入库时间查本程序的索引。0 表示查全部历史，设为 30 时，40 天前的记录会被排除，补传附件可能另建条目。调整天数会保留索引和 Zotero 文献。</dd>
+            </div>
+          </dl>
+        </details>
+      </section>
+      <footer><span role="status" id="status"></span><button type="submit" id="saveSettings" data-en="Save settings">保存设置</button></footer>
+    </fieldset>
+  </form>
+  <template id="folderTemplate">
+    <div class="folder">
+      <div class="heading"><label class="inline"><input type="checkbox" data-field="enable"><span data-en="Watch this folder">启用监听</span></label>
+        <button type="button" class="link" data-remove data-en="Remove">移除</button></div>
+      <label><span data-en="Folder path">目录路径</span><input data-field="path" type="text" required spellcheck="false"></label>
+      <label><span data-en="Ignored names (one per line)">忽略名称（每行一个）</span><textarea data-field="ignore" rows="2" spellcheck="false"></textarea></label>
+      <small data-collection></small>
+    </div>
+  </template>
+</main>
+</body>
+</html>

@@ -2,8 +2,10 @@ package app
 
 import (
 	"encoding/csv"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,8 +19,8 @@ import (
 	"pdf-watcher/internal/i18n"
 	"pdf-watcher/internal/index"
 	"pdf-watcher/internal/logx"
-	"pdf-watcher/internal/meta"
 	"pdf-watcher/internal/pipeline"
+	"pdf-watcher/internal/settings"
 	"pdf-watcher/internal/win"
 	"pdf-watcher/internal/zotero"
 )
@@ -32,6 +34,7 @@ type App struct {
 	watch   *WatcherHub
 	exePath string
 
+	settings  settings.Page
 	menuMu    sync.Mutex
 	trayReady atomic.Bool
 }
@@ -56,31 +59,35 @@ func Run() error {
 	i18n.ApplyConfigOrSystem(cfg.Get().UI.Language, win.SystemUILang())
 
 	zc := zotero.New(cfg.Get().Zotero.LocalAPIURL)
+	activeURL := cfg.Get().Zotero.LocalAPIURL
 	zc.ServerID = cfg.Get().Zotero.ServerID
 	zc.APIKey = cfg.Get().Zotero.APIKey
 	zc.OnPersistAuth = func(serverID, apiKey string) {
 		_ = cfg.Update(func(c *config.Config) {
+			if c.Zotero.LocalAPIURL != activeURL {
+				return
+			}
 			c.Zotero.ServerID = serverID
 			c.Zotero.APIKey = apiKey
 		})
 	}
 	zc.OnClearKey = func() {
 		_ = cfg.Update(func(c *config.Config) {
+			if c.Zotero.LocalAPIURL != activeURL {
+				return
+			}
 			c.Zotero.APIKey = ""
 		})
 	}
 
-	c0 := cfg.Get()
-	res := &meta.Resolver{
-		Crossref: meta.NewCrossref(),
-		PubMed:   meta.NewPubMed(c0.PubMed.Tool, c0.PubMed.Email, c0.PubMed.TimeoutSec),
-		AI:       meta.NewOpenAI(c0.AI.APIURL, c0.AI.APIKey, c0.AI.Model, c0.AI.TimeoutSec),
-		AIOn:     c0.AI.Enable,
-	}
-
 	a := &App{cfg: cfg, log: log, idx: idx, zc: zc, exePath: exe}
-	pipe := pipeline.New(cfg.Get, log, idx, zc, res, win.TryExclusiveOpen)
+	a.settings.RenameCollections = a.renameCollections
+	a.settings.OpenConfig = win.OpenNotepad
+	idx.SetRetentionDays(cfg.Get().Index.RetentionDays)
+	pipe := pipeline.New(cfg.Get, log, idx, zc, win.TryExclusiveOpen)
 	pipe.PersistCollectionID = a.persistCollectionID
+	a.settings.ListReviews, a.settings.GetReview, a.settings.ReviewAction = pipe.PendingReviews, idx.Review, pipe.ReviewAction
+	pipe.OnReview = func(r index.Review) { go a.showReview(r) }
 	pipe.OnZoteroReachable = func(ok bool) {
 		if ok {
 			a.log.Info("-", "zotero", "status=connected")
@@ -94,24 +101,29 @@ func Run() error {
 	a.watch = NewWatcherHub(log, pipe)
 
 	cfg.OnChange(func(c config.Config) {
+		idx.SetRetentionDays(c.Index.RetentionDays)
+		a.syncAutoStart(c.System.AutoStart)
 		i18n.ApplyConfigOrSystem(c.UI.Language, win.SystemUILang())
-		res.AI = meta.NewOpenAI(c.AI.APIURL, c.AI.APIKey, c.AI.Model, c.AI.TimeoutSec)
-		res.AIOn = c.AI.Enable
-		res.PubMed = meta.NewPubMed(c.PubMed.Tool, c.PubMed.Email, c.PubMed.TimeoutSec)
 		a.watch.Rebuild(c)
 		a.rebuildMenu()
 	})
 
+	pipe.Start()
 	go a.watchConfigFile()
 	a.watch.Rebuild(cfg.Get())
 
-	// sync autostart on first run
-	if cfg.Get().System.AutoStart {
-		_ = win.SetAutoStartReg(config.AppName, exe, true)
-	}
+	a.syncAutoStart(cfg.Get().System.AutoStart)
 
 	systray.Run(a.onReady, a.onExit)
 	return nil
+}
+
+func (a *App) syncAutoStart(enabled bool) {
+	if win.AutoStartEnabledReg(config.AppName) != enabled {
+		if err := win.SetAutoStartReg(config.AppName, a.exePath, enabled); err != nil {
+			a.log.Warn("-", "autostart", err.Error())
+		}
+	}
 }
 
 func (a *App) onReady() {
@@ -130,6 +142,7 @@ func (a *App) onReady() {
 }
 
 func (a *App) onExit() {
+	a.settings.Close()
 	a.watch.Close()
 	_ = a.idx.Close()
 	_ = a.log.Close()
@@ -141,14 +154,7 @@ func (a *App) rebuildMenu() {
 	}
 	a.menuMu.Lock()
 	defer a.menuMu.Unlock()
-	// Fresh probe so menu/tooltip match reality (closing Zotero window ≠ quit).
-	if a.zc != nil && a.pipe != nil {
-		if _, err := a.zc.Probe(); err != nil {
-			a.pipe.RefreshZoteroStatus(false)
-		} else {
-			a.pipe.RefreshZoteroStatus(true)
-		}
-	}
+	// The background probe updates the status and triggers a rebuild on transitions.
 	systray.ResetMenu()
 	zoteroOK := a.pipe != nil && a.pipe.ZoteroOK()
 	if zoteroOK {
@@ -165,6 +171,19 @@ func (a *App) rebuildMenu() {
 	}
 	systray.AddMenuItem(i18n.T(statusKey), "").Disable()
 	systray.AddSeparator()
+
+	mReview := systray.AddMenuItem(i18n.T("tray.review"), "")
+	mReview.Click(func() {
+		go func() {
+			address, err := a.settings.ReviewURL(a.cfg)
+			if err == nil {
+				err = win.OpenFile(address)
+			}
+			if err != nil {
+				a.log.Error("-", "review", err.Error())
+			}
+		}()
+	})
 
 	mAdd := systray.AddMenuItem(i18n.T("tray.addWatch"), "")
 	mAdd.Click(func() { go a.addWatch() })
@@ -202,11 +221,23 @@ func (a *App) rebuildMenu() {
 	}
 
 	mCfg := systray.AddMenuItem(i18n.T("tray.openConfig"), "")
-	mCfg.Click(func() { _ = win.OpenNotepad(a.cfg.Path()) })
+	mCfg.Click(func() {
+		go func() {
+			address, err := a.settings.URL(a.cfg)
+			if err == nil {
+				err = win.OpenFile(address)
+			}
+			if err != nil {
+				a.log.Error("-", "settings", "could not open settings page")
+			}
+		}()
+	})
 	mLogs := systray.AddMenuItem(i18n.T("tray.openLogs"), "")
 	mLogs.Click(func() { _ = win.OpenExplorer(a.cfg.LogsDir()) })
 
 	mHelp := systray.AddMenuItem(i18n.T("tray.help"), "")
+	mRaw := mHelp.AddSubMenuItem(i18n.T("tray.rawConfig"), "")
+	mRaw.Click(func() { _ = win.OpenNotepad(a.cfg.Path()) })
 	mGuideZh := mHelp.AddSubMenuItem(i18n.T("tray.openGuideZh"), "")
 	mGuideZh.Click(func() { go a.openGuide("zh") })
 	mGuideEn := mHelp.AddSubMenuItem(i18n.T("tray.openGuideEn"), "")
@@ -224,7 +255,6 @@ func (a *App) rebuildMenu() {
 	mAuto := systray.AddMenuItemCheckbox(i18n.T("tray.autoStart"), "", autoOn)
 	mAuto.Click(func() {
 		next := !win.AutoStartEnabledReg(config.AppName)
-		_ = win.SetAutoStartReg(config.AppName, a.exePath, next)
 		_ = a.cfg.Update(func(c *config.Config) { c.System.AutoStart = next })
 		a.rebuildMenu()
 	})
@@ -232,6 +262,66 @@ func (a *App) rebuildMenu() {
 	systray.AddSeparator()
 	mQuit := systray.AddMenuItem(i18n.T("tray.quit"), "")
 	mQuit.Click(func() { systray.Quit() })
+}
+
+var publicationYear = regexp.MustCompile(`[12][0-9]{3}`)
+
+func (a *App) showReview(r index.Review) {
+	base, err := a.settings.ReviewURL(a.cfg)
+	if err != nil {
+		a.log.Error(r.Path, "notification", err.Error())
+		return
+	}
+	details := base + "&id=" + url.QueryEscape(r.ID) + "&v=" + url.QueryEscape(r.Revision)
+	label, target := i18n.T("review.approve"), ""
+	rec := r.Record
+	if r.TargetKey != "" {
+		label = i18n.T("review.attach")
+		target = r.Target.Title
+		if r.LookupFamily != "" {
+			rec = r.Target
+		}
+	}
+	author := "—"
+	if len(rec.Creators) > 0 {
+		author = strings.TrimSpace(rec.Creators[0].FirstName + " " + rec.Creators[0].LastName)
+	}
+	date := publicationYear.FindString(rec.Date)
+	if date == "" {
+		date = "—"
+	}
+	source := strings.NewReplacer("crossref", "Crossref", "pubmed", "PubMed", "+ai-id", "", "+", " + ", "unverified", i18n.T("review.unverified")).Replace(rec.Source)
+	title := rec.Title
+	summary := author + " · " + date + " · " + source
+	if target != "" {
+		if target == rec.Title {
+			title = i18n.T("review.target") + " · " + target
+		} else {
+			summary += "\n" + i18n.T("review.target") + " · " + target
+		}
+	}
+	if d := r.Destination; d != nil {
+		collection := d.Path
+		if collection == "" {
+			switch {
+			case d.Key != "":
+				collection = i18n.T("review.collectionKey") + " " + d.Key
+			case r.TargetKey != "":
+				collection = i18n.T("review.keepCollections")
+			default:
+				collection = i18n.T("review.unfiled")
+			}
+		}
+		summary += "\n" + i18n.T("review.collection") + " · " + collection
+	}
+	approveURL := details + "&action=approve"
+	if r.Supplement && r.TargetKey == "" {
+		approveURL = ""
+		summary += "\n" + i18n.T("review.waiting")
+	}
+	if err = win.ReviewToast(filepath.Base(r.Path), title, summary, label, i18n.T("review.details"), approveURL, details); err != nil {
+		a.log.Warn(r.Path, "notification", err.Error())
+	}
 }
 
 func (a *App) setLang(lang string) {
@@ -261,10 +351,11 @@ func (a *App) persistCollectionID(watchDir, collectionName, collectionID string)
 	_ = a.cfg.Update(func(c *config.Config) {
 		for i := range c.WatchDirs {
 			if _, ok := config.FindWatchDir([]config.WatchDir{c.WatchDirs[i]}, watchDir); ok {
-				c.WatchDirs[i].CollectionID = collectionID
-				if collectionName != "" {
-					c.WatchDirs[i].CollectionName = collectionName
+				wd := &c.WatchDirs[i]
+				if wd.CollectionID != "" || (wd.CollectionName != collectionName && !(wd.CollectionName == "" && collectionName == "inbox")) {
+					return
 				}
+				wd.CollectionID, wd.CollectionName = collectionID, collectionName
 				return
 			}
 		}
@@ -281,6 +372,11 @@ func (a *App) reconcileCollections() error {
 	if err != nil {
 		return err
 	}
+	a.renameCollections(renames)
+	return nil
+}
+
+func (a *App) renameCollections(renames []config.CollRename) {
 	for _, r := range renames {
 		if r.CollectionID == "" || r.NewName == "" {
 			continue
@@ -291,7 +387,6 @@ func (a *App) reconcileCollections() error {
 			a.log.Infof("-", "collection_rename", "id=%s name=%s", r.CollectionID, r.NewName)
 		}
 	}
-	return nil
 }
 
 func (a *App) addWatch() {
@@ -396,7 +491,9 @@ func (a *App) watchConfigFile() {
 	}
 	_ = w.Add(filepath.Dir(a.cfg.Path()))
 	deb := config.Debounce(400*time.Millisecond, func() {
-		_ = a.cfg.ReloadFromDisk()
+		if err := a.cfg.ReloadFromDisk(); err != nil {
+			a.log.Error(a.cfg.Path(), "config", err.Error())
+		}
 	})
 	for {
 		select {
@@ -404,7 +501,7 @@ func (a *App) watchConfigFile() {
 			if !ok {
 				return
 			}
-			if filepath.Base(ev.Name) == "config.yaml" {
+			if strings.EqualFold(filepath.Clean(ev.Name), filepath.Clean(a.cfg.Path())) {
 				deb()
 			}
 		case <-w.Errors:

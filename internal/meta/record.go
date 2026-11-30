@@ -1,5 +1,7 @@
 package meta
 
+import "path/filepath"
+
 type Creator struct {
 	CreatorType string `json:"creatorType"`
 	FirstName   string `json:"firstName"`
@@ -13,29 +15,13 @@ type Record struct {
 	AbstractNote     string    `json:"abstractNote"`
 	DOI              string    `json:"DOI"`
 	PublicationTitle string    `json:"publicationTitle"`
-	PMID             string    `json:"-"`
-	PMCID            string    `json:"-"`
-	Source           string    `json:"-"` // crossref|pubmed|crossref+pubmed|filename (+optional +ai-id)
-	Warn             string    `json:"-"` // e.g. dual-source mismatch
+	PMID             string    `json:"pmid,omitempty"`
+	PMCID            string    `json:"pmcid,omitempty"`
+	Source           string    `json:"source,omitempty"` // crossref, pubmed, crossref+pubmed (optionally +ai-id), or unverified
+	Warn             string    `json:"warn,omitempty"`   // e.g. dual-source mismatch
 }
 
-func FilenameRecord(path string) Record {
-	return Record{
-		Title:  TitleFromFilename(path),
-		Source: "filename",
-	}
-}
-
-// FilenameRecordWithText uses PDF/DOCX front text when the filename title is weak (e.g. "263").
-func FilenameRecordWithText(path, text string) Record {
-	title := TitleFromFilename(path)
-	if WeakFilenameTitle(title) {
-		if t := TitleFromText(text); t != "" {
-			title = t
-		}
-	}
-	return Record{
-		Title:  title,
-		Source: "filename",
-	}
+// A review placeholder preserves the attachment when no catalogue record is verified.
+func reviewRecord(path, reason string) Record {
+	return Record{Title: "[待核验] " + filepath.Base(path), Source: "unverified", Warn: reason}
 }

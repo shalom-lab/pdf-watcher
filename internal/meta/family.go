@@ -2,6 +2,7 @@ package meta
 
 import (
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -38,13 +39,9 @@ func FileFamilyKey(path string) string {
 	return ""
 }
 
-// IndexFamilyKey is stored in SQLite for sibling attach lookups.
-func IndexFamilyKey(path string, title string) string {
-	if k := FileFamilyKey(path); k != "" {
-		return k
-	}
-	if CanMatchByTitle(title, "") {
-		return "stem:" + NormalizeTitle(title)
-	}
-	return ""
+var supplementName = regexp.MustCompile("(?i)(?:附件|附录|补充材料|(?:^|[-_ .])(?:mmc|esm|si|suppl|supplement(?:ary)?|appendix)[-_ .0-9]*(?:$|[-_ .]))")
+
+func IsSupplement(path string) bool {
+	name := filepath.Base(path)
+	return supplementName.MatchString(strings.TrimSuffix(name, filepath.Ext(name)))
 }

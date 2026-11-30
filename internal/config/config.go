@@ -5,30 +5,66 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"pdf-watcher/internal/responses"
 )
 
 const AppName = "pdf-watcher"
 
-// AI is any OpenAI-compatible chat completions API (DeepSeek / OpenAI / 通义 / …).
-// Only used to find DOI/PMID; bibliographic fields always come from Crossref/PubMed.
+// AI configures the Responses models used to read title and identifier hints.
 type AI struct {
+	Enable         bool           `yaml:"enable"`
+	DefaultProfile string         `yaml:"defaultProfile"`
+	Profiles       []ModelProfile `yaml:"profiles"` // ordered fallback candidates
+}
+
+type ModelProfile struct {
+	ID         string `yaml:"id"`
+	Provider   string `yaml:"provider"`
 	Enable     bool   `yaml:"enable"`
 	APIKey     string `yaml:"apiKey"`
-	APIURL     string `yaml:"apiUrl"` // .../v1/chat/completions
 	Model      string `yaml:"model"`
 	TimeoutSec int    `yaml:"timeoutSec"`
 }
 
+func (p *ModelProfile) UnmarshalYAML(node *yaml.Node) error {
+	type plain ModelProfile
+	values := plain{Enable: true, TimeoutSec: 30}
+	if err := node.Decode(&values); err != nil {
+		return err
+	}
+	*p = ModelProfile(values)
+	return nil
+}
+
+func (a AI) ActiveProfiles() []ModelProfile {
+	if !a.Enable {
+		return nil
+	}
+	var active []ModelProfile
+	for _, profile := range a.Profiles {
+		if !profile.Enable || strings.TrimSpace(profile.APIKey) == "" {
+			continue
+		}
+		if profile.ID == a.DefaultProfile {
+			active = append([]ModelProfile{profile}, active...)
+		} else {
+			active = append(active, profile)
+		}
+	}
+	return active
+}
+
 type Zotero struct {
-	LocalAPIURL          string `yaml:"localApiUrl"`
-	ServerID             string `yaml:"serverId"`
-	APIKey               string `yaml:"apiKey"`
-	DefaultCollectionID  string `yaml:"defaultCollectionId"`
+	LocalAPIURL         string `yaml:"localApiUrl"`
+	ServerID            string `yaml:"serverId"`
+	APIKey              string `yaml:"apiKey"`
+	DefaultCollectionID string `yaml:"defaultCollectionId"`
 }
 
 type WatchDir struct {
@@ -40,11 +76,12 @@ type WatchDir struct {
 }
 
 type System struct {
-	AutoStart     bool `yaml:"autoStart"`
-	StableWaitMs  int  `yaml:"stableWaitMs"`
-	StablePollMs  int  `yaml:"stablePollMs"`
-	StableTimeoutMs int `yaml:"stableTimeoutMs"`
-	MaxQueue      int  `yaml:"maxQueue"`
+	AutoVerified    bool `yaml:"autoVerified"`
+	AutoStart       bool `yaml:"autoStart"`
+	StableWaitMs    int  `yaml:"stableWaitMs"`
+	StablePollMs    int  `yaml:"stablePollMs"`
+	StableTimeoutMs int  `yaml:"stableTimeoutMs"`
+	MaxQueue        int  `yaml:"maxQueue"`
 }
 
 type PubMed struct {
@@ -94,11 +131,10 @@ func AppDir() (string, error) {
 func Default() Config {
 	return Config{
 		AI: AI{
-			Enable:     true,
-			APIKey:     "",
-			APIURL:     "https://api.deepseek.com/v1/chat/completions",
-			Model:      "deepseek-flash", // DeepSeek V4.1-Flash; legacy deepseek-chat retired
-			TimeoutSec: 30,
+			Enable: true, DefaultProfile: "deepseek",
+			Profiles: []ModelProfile{{ID: "deepseek", Provider: "deepseek", Enable: true,
+				Model: "deepseek-flash", TimeoutSec: 30,
+			}},
 		},
 		Zotero: Zotero{
 			LocalAPIURL: "http://127.0.0.1:23119/api",
@@ -128,7 +164,7 @@ func LoadOrCreate() (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, "config.yaml")
+	path := filepath.Join(dir, "settings.yaml")
 	m := &Manager{path: path, dir: dir}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -151,46 +187,39 @@ func LoadOrCreate() (*Manager, error) {
 
 func parseConfig(data []byte) (Config, error) {
 	cfg := Default()
+	cfg.AI.DefaultProfile = ""
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return Config{}, fmt.Errorf("parse config: %w", err)
+		return Config{}, fmt.Errorf("parse settings: %w", err)
 	}
-	migrateLegacyDeepseek(data, &cfg)
 	normalize(&cfg)
-	return cfg, nil
+	return cfg, cfg.AI.Validate()
 }
 
-// migrateLegacyDeepseek copies old `deepseek:` block into `ai:` when `ai` was absent.
-func migrateLegacyDeepseek(data []byte, c *Config) {
-	var root map[string]any
-	if err := yaml.Unmarshal(data, &root); err != nil {
-		return
+func (a AI) Validate() error {
+	seen := make(map[string]bool)
+	for _, p := range a.Profiles {
+		if strings.TrimSpace(p.ID) == "" || len(p.ID) > 128 || seen[p.ID] {
+			return fmt.Errorf("ai.profiles entries need unique nonempty IDs")
+		}
+		seen[p.ID] = true
+		if responses.ProviderEndpoint(p.Provider) == "" {
+			return fmt.Errorf("unknown provider for AI profile %q", p.ID)
+		}
+		if strings.TrimSpace(p.Model) == "" || len(p.Model) > 160 || p.TimeoutSec < 1 {
+			return fmt.Errorf("invalid model or timeout for AI profile %q", p.ID)
+		}
 	}
-	if _, hasAI := root["ai"]; hasAI {
-		return
+	if a.DefaultProfile != "" && !seen[a.DefaultProfile] {
+		return fmt.Errorf("ai.defaultProfile must name an entry in ai.profiles")
 	}
-	if _, hasDS := root["deepseek"]; !hasDS {
-		return
-	}
-	var leg struct {
-		Deepseek AI `yaml:"deepseek"`
-	}
-	if err := yaml.Unmarshal(data, &leg); err != nil {
-		return
-	}
-	c.AI = leg.Deepseek
+	return nil
 }
 
 func normalize(c *Config) {
-	if c.AI.APIURL == "" {
-		c.AI.APIURL = Default().AI.APIURL
+	if c.AI.DefaultProfile == "" && len(c.AI.Profiles) > 0 {
+		c.AI.DefaultProfile = c.AI.Profiles[0].ID
 	}
-	if c.AI.Model == "" {
-		c.AI.Model = Default().AI.Model
-	}
-	if c.AI.TimeoutSec <= 0 {
-		c.AI.TimeoutSec = 30
-	}
-	if c.Zotero.LocalAPIURL == "" || !isLoopbackHTTPURL(c.Zotero.LocalAPIURL) {
+	if c.Zotero.LocalAPIURL == "" || !IsLoopbackHTTPURL(c.Zotero.LocalAPIURL) {
 		c.Zotero.LocalAPIURL = Default().Zotero.LocalAPIURL
 	}
 	if c.PubMed.Tool == "" {
@@ -239,33 +268,65 @@ func (m *Manager) OnChange(fn func(Config)) {
 }
 
 func (m *Manager) Update(fn func(*Config)) error {
+	return m.UpdateChecked(func(c *Config) error { fn(c); return nil })
+}
+
+// UpdateChecked atomically validates, persists, and publishes one config edit.
+func (m *Manager) UpdateChecked(fn func(*Config) error) error {
 	m.mu.Lock()
-	fn(&m.cfg)
-	normalize(&m.cfg)
-	cfg := m.cfg
-	cbs := append([]func(Config){}, m.onChange...)
-	m.mu.Unlock()
-	if err := m.write(cfg); err != nil {
+	// An editor may have replaced the YAML before the filesystem notification arrived.
+	data, err := os.ReadFile(m.path)
+	if err != nil {
+		m.mu.Unlock()
 		return err
 	}
+	current, err := parseConfig(data)
+	if err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	next := current
+	next.AI.Profiles = append([]ModelProfile{}, current.AI.Profiles...)
+	next.WatchDirs = append([]WatchDir(nil), current.WatchDirs...)
+	if err := fn(&next); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	normalize(&next)
+	if err := next.AI.Validate(); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	if !reflect.DeepEqual(current, next) {
+		data, err = updatedYAML(data, current, next)
+		if err == nil {
+			err = m.write(data)
+		}
+		if err != nil {
+			m.mu.Unlock()
+			return err
+		}
+	}
+	m.cfg = next
+	cbs := append([]func(Config){}, m.onChange...)
+	m.mu.Unlock()
 	for _, cb := range cbs {
-		cb(cfg)
+		cb(next)
 	}
 	return nil
 }
 
 func (m *Manager) Save() error {
-	m.mu.RLock()
-	cfg := m.cfg
-	m.mu.RUnlock()
-	return m.write(cfg)
-}
-
-func (m *Manager) write(cfg Config) error {
-	data, err := yaml.Marshal(&cfg)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	data, err := yaml.Marshal(&m.cfg)
 	if err != nil {
 		return err
 	}
+	return m.write(data)
+}
+
+func (m *Manager) write(data []byte) error {
 	tmp := m.path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
@@ -274,15 +335,17 @@ func (m *Manager) write(cfg Config) error {
 }
 
 func (m *Manager) ReloadFromDisk() error {
+	m.mu.Lock()
 	data, err := os.ReadFile(m.path)
 	if err != nil {
+		m.mu.Unlock()
 		return err
 	}
 	cfg, err := parseConfig(data)
 	if err != nil {
+		m.mu.Unlock()
 		return err
 	}
-	m.mu.Lock()
 	m.cfg = cfg
 	cbs := append([]func(Config){}, m.onChange...)
 	m.mu.Unlock()
@@ -292,9 +355,9 @@ func (m *Manager) ReloadFromDisk() error {
 	return nil
 }
 
-// isLoopbackHTTPURL requires Zotero Local API to stay on this machine
+// IsLoopbackHTTPURL requires Zotero Local API to stay on this machine
 // so the stored API key is never sent to a remote host by misconfig.
-func isLoopbackHTTPURL(raw string) bool {
+func IsLoopbackHTTPURL(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {
 		return false

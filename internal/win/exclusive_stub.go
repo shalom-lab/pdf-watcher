@@ -34,4 +34,8 @@ func OpenExplorer(dir string) error { return nil }
 
 func OpenFile(path string) error { return nil }
 
+func ReviewToast(title, description, target, approveLabel, detailsLabel, approveURL, detailsURL string) error {
+	return nil
+}
+
 func SystemUILang() i18n.Lang { return i18n.En }

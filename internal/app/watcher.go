@@ -28,17 +28,16 @@ func NewWatcherHub(log *logx.Logger, pipe *pipeline.Pipeline) *WatcherHub {
 func (h *WatcherHub) Rebuild(cfg config.Config) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.w != nil {
-		_ = h.w.Close()
-		h.w = nil
+	if h.w == nil {
+		w, err := fsnotify.NewWatcher()
+		if err != nil {
+			h.log.Error("-", "watch", err.Error())
+			return
+		}
+		h.w = w
+		go h.loop(w)
 	}
-	w, err := fsnotify.NewWatcher()
-	if err != nil {
-		h.log.Error("-", "watch", err.Error())
-		return
-	}
-	h.w = w
-	h.dirs = map[string]config.WatchDir{}
+	dirs := make(map[string]config.WatchDir)
 	for _, d := range cfg.WatchDirs {
 		if d.Path == "" || !d.Enable {
 			continue
@@ -47,21 +46,24 @@ func (h *WatcherHub) Rebuild(cfg config.Config) {
 		if err != nil {
 			continue
 		}
-		if err := w.Add(abs); err != nil {
-			h.log.Warn(abs, "watch", err.Error())
-			continue
+		if _, exists := h.dirs[abs]; !exists {
+			if err := h.w.Add(abs); err != nil {
+				h.log.Warn(abs, "watch", err.Error())
+				continue
+			}
+			h.log.Info(abs, "watch", "added")
 		}
-		h.dirs[abs] = d
-		h.log.Info(abs, "watch", "added")
+		dirs[abs] = d
 	}
-	go h.loop(cfg)
+	for path := range h.dirs {
+		if _, keep := dirs[path]; !keep {
+			_ = h.w.Remove(path)
+		}
+	}
+	h.dirs = dirs
 }
 
-func (h *WatcherHub) loop(cfg config.Config) {
-	w := h.w
-	if w == nil {
-		return
-	}
+func (h *WatcherHub) loop(w *fsnotify.Watcher) {
 	for {
 		select {
 		case ev, ok := <-w.Events:

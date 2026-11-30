@@ -6,6 +6,7 @@ pdf-watcher.exe
 *.log
 *.db
 config.yaml
+settings.yaml
 zotero-collections.csv
 logo-grid.png
 __pycache__/

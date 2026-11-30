@@ -180,10 +180,10 @@ func titleScore(s string) int {
 }
 
 func CanMatchByTitle(title, source string) bool {
-	n := NormalizeTitle(title)
-	if len([]rune(n)) < MinTitleNormLen {
-		return false
-	}
-	_ = source
-	return true
+	return (strings.HasPrefix(source, "crossref") || strings.HasPrefix(source, "pubmed")) && len([]rune(CatalogueTitle(title))) >= MinTitleNormLen
+}
+
+// CatalogueTitle retains words and punctuation from the scholarly title for index matching.
+func CatalogueTitle(title string) string {
+	return strings.ToLower(strings.Join(strings.Fields(title), " "))
 }
