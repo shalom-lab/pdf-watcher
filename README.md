@@ -10,6 +10,8 @@
 [![Go](https://img.shields.io/badge/Go-1.26.2+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Zotero](https://img.shields.io/badge/Zotero-10%20Local%20API-CC2936)](https://www.zotero.org/)
 
+**[下载最新版 pdf-watcher.exe（Windows x64）](https://github.com/shalom-lab/pdf-watcher/releases/latest/download/pdf-watcher.exe)** · [版本说明](https://github.com/shalom-lab/pdf-watcher/releases/latest)
+
 </div>
 
 [中文使用指南](assets/guide/README.zh-CN.md) · [English user guide](assets/guide/README.en.md)
@@ -67,6 +69,8 @@ go build -ldflags="-H=windowsgui -s -w" -o pdf-watcher.exe .
 ```
 
 发布物为单个 Windows exe，内嵌托盘图标、网页设置和中英文指南。
+
+GitHub Actions 在提交到 `master` 或向该分支发起拉取请求时运行 Windows 测试和构建。推送形如 `v1.2.3` 的版本标签后，同一流程会把通过测试的 `pdf-watcher.exe` 发布到对应的 GitHub Release。
 
 ---
 
