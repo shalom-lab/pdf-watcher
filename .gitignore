@@ -1,5 +1,6 @@
 pdf-watcher.exe
 *.exe
+*.exe~
 *.test
 .idea/
 .vscode/

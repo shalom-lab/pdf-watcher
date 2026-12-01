@@ -3,7 +3,9 @@
 package win
 
 import (
+	"fmt"
 	"os/exec"
+	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -38,7 +40,12 @@ const (
 )
 
 func PickFolder(title string) (string, error) {
-	procCoInitializeEx.Call(0, coinitApartment)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	hr, _, _ := procCoInitializeEx.Call(0, coinitApartment)
+	if int32(hr) < 0 {
+		return "", fmt.Errorf("CoInitializeEx failed: 0x%08x", uint32(hr))
+	}
 	defer procCoUninitialize.Call()
 
 	buf := make([]uint16, windows.MAX_PATH)

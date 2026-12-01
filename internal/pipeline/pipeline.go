@@ -136,9 +136,23 @@ func (p *Pipeline) flushPending() {
 	}
 	p.pending = map[string]Job{}
 	p.pendingMu.Unlock()
-	p.Log.Infof("-", "queue", "Zotero connected; flush pending=%d", len(jobs))
+	p.Log.Infof("-", "queue", "resuming pending=%d", len(jobs))
+	retry := false
 	for _, j := range jobs {
-		p.enqueueNow(j)
+		if !p.enqueueNow(j) {
+			p.parkPending(j)
+			retry = true
+		}
+	}
+	if retry {
+		time.AfterFunc(5*time.Second, p.flushPending)
+	}
+}
+
+// A newly saved model key wakes files held before identification.
+func (p *Pipeline) ConfigChanged() {
+	if p.ZoteroOK() && len(p.getCfg().AI.ActiveProfiles()) > 0 {
+		time.AfterFunc(time.Second, p.flushPending)
 	}
 }
 
@@ -155,21 +169,23 @@ func (p *Pipeline) Enqueue(job Job) {
 	p.enqueueNow(job)
 }
 
-func (p *Pipeline) enqueueNow(job Job) {
+func (p *Pipeline) enqueueNow(job Job) bool {
 	cfg := p.getCfg()
 	if len(p.queue) >= cfg.System.MaxQueue {
 		p.Log.Error(job.Path, "queue", "full; drop")
-		return
+		return false
 	}
 	if _, loaded := p.inflight.LoadOrStore(job.Path, struct{}{}); loaded {
-		return
+		return false
 	}
 	select {
 	case p.queue <- job:
 		p.Log.Info(job.Path, "queue", "enqueued")
+		return true
 	default:
 		p.inflight.Delete(job.Path)
 		p.Log.Error(job.Path, "queue", "full; drop")
+		return false
 	}
 }
 
@@ -231,6 +247,11 @@ func (p *Pipeline) process(job Job) {
 		}
 		p.setZoteroOK(true)
 	}
+	if len(cfg.AI.ActiveProfiles()) == 0 {
+		p.Log.Warn(path, "ai", "configure an enabled AI model and API key; file queued")
+		p.parkPending(job)
+		return
+	}
 
 	err := stable.WaitReady(path, stable.Options{
 		Wait:      time.Duration(cfg.System.StableWaitMs) * time.Millisecond,
@@ -240,6 +261,9 @@ func (p *Pipeline) process(job Job) {
 	})
 	if err != nil {
 		p.Log.Error(path, "stable", err.Error())
+		if err.Error() == "stable wait timeout" {
+			time.AfterFunc(5*time.Second, func() { p.enqueueNow(job) })
+		}
 		return
 	}
 
@@ -317,6 +341,12 @@ func (p *Pipeline) process(job Job) {
 		resolver.Models = append(resolver.Models, client)
 	}
 	rec := resolver.ResolveFull(in)
+	if strings.HasPrefix(rec.Warn, "AI identification failed:") || rec.Warn == "AI did not identify this document" {
+		p.Log.Warn(path, "ai", rec.Warn+"; retrying later")
+		p.parkPending(job)
+		time.AfterFunc(5*time.Minute, p.ConfigChanged)
+		return
+	}
 	r := index.Review{ServerID: serverID, FileHash: hash, Path: path, WatchDir: job.WatchDir, CollectionID: job.CollectionID, Record: rec}
 	if rec.Source == "unverified" && rec.Warn == meta.NoMatch && meta.IsSupplement(path) &&
 		meta.ExtractIDs(ex.Subject+" "+ex.Text) == (meta.IDs{}) {

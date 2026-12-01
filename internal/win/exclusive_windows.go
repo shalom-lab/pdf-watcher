@@ -38,20 +38,20 @@ func IsHiddenOrSystem(path string) bool {
 	return attrs&windows.FILE_ATTRIBUTE_HIDDEN != 0 || attrs&windows.FILE_ATTRIBUTE_SYSTEM != 0
 }
 
-func SingleInstance(name string) (release func(), ok bool) {
+func SingleInstance(name string) (release func(), alreadyRunning bool, err error) {
 	n, err := windows.UTF16PtrFromString(`Local\` + name)
 	if err != nil {
-		return func() {}, false
+		return nil, false, err
 	}
 	h, err := windows.CreateMutex(nil, false, n)
 	if err == windows.ERROR_ALREADY_EXISTS {
 		if h != 0 {
 			_ = windows.CloseHandle(h)
 		}
-		return func() {}, false
+		return nil, true, nil
 	}
 	if err != nil {
-		return func() {}, false
+		return nil, false, err
 	}
-	return func() { _ = windows.CloseHandle(h) }, true
+	return func() { _ = windows.CloseHandle(h) }, false, nil
 }

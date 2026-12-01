@@ -18,8 +18,8 @@ func TryExclusiveOpen(path string) error {
 
 func IsHiddenOrSystem(path string) bool { return false }
 
-func SingleInstance(name string) (func(), bool) {
-	return func() {}, true
+func SingleInstance(name string) (func(), bool, error) {
+	return func() {}, false, nil
 }
 
 func AutoStartEnabledReg(valueName string) bool { return false }
@@ -37,5 +37,7 @@ func OpenFile(path string) error { return nil }
 func ReviewToast(title, description, target, approveLabel, detailsLabel, approveURL, detailsURL string) error {
 	return nil
 }
+
+func StatusToast(title, description, openURL string) error { return nil }
 
 func SystemUILang() i18n.Lang { return i18n.En }

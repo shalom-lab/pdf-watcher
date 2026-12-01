@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/csv"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -47,7 +48,7 @@ func Run() error {
 	if err != nil {
 		return err
 	}
-	log, err := logx.New(cfg.LogsDir())
+	log, err := logx.New(cfg.LogsDir(), cfg.Get().System.LogRetentionDays)
 	if err != nil {
 		return err
 	}
@@ -81,8 +82,11 @@ func Run() error {
 	}
 
 	a := &App{cfg: cfg, log: log, idx: idx, zc: zc, exePath: exe}
+	a.log.Infof("-", "startup", "starting exe=%s", exe)
 	a.settings.RenameCollections = a.renameCollections
 	a.settings.OpenConfig = win.OpenNotepad
+	a.settings.OpenLogs = win.OpenExplorer
+	a.settings.Logs = log
 	idx.SetRetentionDays(cfg.Get().Index.RetentionDays)
 	pipe := pipeline.New(cfg.Get, log, idx, zc, win.TryExclusiveOpen)
 	pipe.PersistCollectionID = a.persistCollectionID
@@ -102,9 +106,13 @@ func Run() error {
 
 	cfg.OnChange(func(c config.Config) {
 		idx.SetRetentionDays(c.Index.RetentionDays)
+		if err := log.SetRetentionDays(c.System.LogRetentionDays); err != nil {
+			log.Warn("-", "log_retention", err.Error())
+		}
 		a.syncAutoStart(c.System.AutoStart)
 		i18n.ApplyConfigOrSystem(c.UI.Language, win.SystemUILang())
 		a.watch.Rebuild(c)
+		pipe.ConfigChanged()
 		a.rebuildMenu()
 	})
 
@@ -126,19 +134,73 @@ func (a *App) syncAutoStart(enabled bool) {
 	}
 }
 
+func (a *App) toggleAutoStart() {
+	next := !win.AutoStartEnabledReg(config.AppName)
+	if err := win.SetAutoStartReg(config.AppName, a.exePath, next); err != nil {
+		a.log.Error("-", "autostart", err.Error())
+		a.notifyStatus("pdf-watcher", i18n.T("action.autostartFailed"))
+		return
+	}
+	if err := a.cfg.Update(func(c *config.Config) { c.System.AutoStart = next }); err != nil {
+		_ = win.SetAutoStartReg(config.AppName, a.exePath, !next)
+		a.log.Error("-", "autostart", err.Error())
+		a.notifyStatus("pdf-watcher", i18n.T("action.autostartFailed"))
+		return
+	}
+	a.rebuildMenu()
+	key := "action.autostartOff"
+	if next {
+		key = "action.autostartOn"
+	}
+	a.notifyStatus("pdf-watcher", i18n.T(key))
+}
+
 func (a *App) onReady() {
 	systray.SetIcon(assets.Icon)
+	systray.SetOnClick(func(menu systray.IMenu) { menu.ShowMenu() })
 	systray.SetOnRClick(func(menu systray.IMenu) { menu.ShowMenu() })
 	a.trayReady.Store(true)
 	a.rebuildMenu()
 	go func() {
 		if _, err := a.zc.Probe(); err != nil {
 			a.log.Warn("-", "zotero", "startup probe failed: "+err.Error())
+			a.announceStartup(false)
 		} else {
 			a.log.Info("-", "zotero", "startup probe ok")
+			a.announceStartup(true)
 			_ = a.reconcileCollections()
 		}
 	}()
+}
+
+func (a *App) notifyStatus(title, message string) {
+	go func() {
+		if err := win.StatusToast(title, message, ""); err != nil {
+			a.log.Warn("-", "notification", err.Error())
+		}
+	}()
+}
+
+func (a *App) announceStartup(zoteroOK bool) {
+	count := a.watch.ActiveCount()
+	message := fmt.Sprintf(i18n.T("startup.watching"), count)
+	if count == 0 {
+		message = i18n.T("startup.noFolders")
+	}
+	if len(a.cfg.Get().AI.ActiveProfiles()) == 0 {
+		message += "\n" + i18n.T("startup.noAI")
+	}
+	if !zoteroOK {
+		message += "\n" + i18n.T("startup.noZotero")
+	}
+	url, err := a.settings.URL(a.cfg)
+	if err != nil {
+		a.log.Warn("-", "settings", err.Error())
+	}
+	a.log.Infof("-", "startup", "ready watching=%d ai=%t zotero=%t", count, len(a.cfg.Get().AI.ActiveProfiles()) > 0, zoteroOK)
+	if err := win.StatusToast(i18n.T("startup.ready"), message, url); err != nil {
+		a.log.Warn("-", "notification", err.Error())
+	}
 }
 
 func (a *App) onExit() {
@@ -157,7 +219,9 @@ func (a *App) rebuildMenu() {
 	// The background probe updates the status and triggers a rebuild on transitions.
 	systray.ResetMenu()
 	zoteroOK := a.pipe != nil && a.pipe.ZoteroOK()
-	if zoteroOK {
+	if a.pipe.Paused() {
+		systray.SetTooltip(i18n.T("tray.tooltip.paused"))
+	} else if zoteroOK {
 		systray.SetTooltip(i18n.T("tray.tooltip"))
 	} else {
 		systray.SetTooltip(i18n.T("tray.tooltip.down"))
@@ -170,6 +234,10 @@ func (a *App) rebuildMenu() {
 		statusKey = "tray.zotero.ok"
 	}
 	systray.AddMenuItem(i18n.T(statusKey), "").Disable()
+	systray.AddMenuItem(fmt.Sprintf(i18n.T("tray.watching"), a.watch.ActiveCount()), "").Disable()
+	if len(a.cfg.Get().AI.ActiveProfiles()) == 0 {
+		systray.AddMenuItem(i18n.T("tray.aiMissing"), "").Disable()
+	}
 	systray.AddSeparator()
 
 	mReview := systray.AddMenuItem(i18n.T("tray.review"), "")
@@ -181,6 +249,7 @@ func (a *App) rebuildMenu() {
 			}
 			if err != nil {
 				a.log.Error("-", "review", err.Error())
+				a.notifyStatus("pdf-watcher", i18n.T("action.openFailed"))
 			}
 		}()
 	})
@@ -214,10 +283,18 @@ func (a *App) rebuildMenu() {
 	systray.AddSeparator()
 	if a.pipe.Paused() {
 		m := systray.AddMenuItem(i18n.T("tray.resumeAll"), "")
-		m.Click(func() { a.pipe.SetPaused(false); a.rebuildMenu() })
+		m.Click(func() {
+			a.pipe.SetPaused(false)
+			a.rebuildMenu()
+			a.notifyStatus("pdf-watcher", i18n.T("action.resumed"))
+		})
 	} else {
 		m := systray.AddMenuItem(i18n.T("tray.pauseAll"), "")
-		m.Click(func() { a.pipe.SetPaused(true); a.rebuildMenu() })
+		m.Click(func() {
+			a.pipe.SetPaused(true)
+			a.rebuildMenu()
+			a.notifyStatus("pdf-watcher", i18n.T("action.paused"))
+		})
 	}
 
 	mCfg := systray.AddMenuItem(i18n.T("tray.openConfig"), "")
@@ -228,16 +305,27 @@ func (a *App) rebuildMenu() {
 				err = win.OpenFile(address)
 			}
 			if err != nil {
-				a.log.Error("-", "settings", "could not open settings page")
+				a.log.Error("-", "settings", err.Error())
+				a.notifyStatus("pdf-watcher", i18n.T("action.openFailed"))
 			}
 		}()
 	})
 	mLogs := systray.AddMenuItem(i18n.T("tray.openLogs"), "")
-	mLogs.Click(func() { _ = win.OpenExplorer(a.cfg.LogsDir()) })
+	mLogs.Click(func() {
+		if err := win.OpenExplorer(a.cfg.LogsDir()); err != nil {
+			a.log.Error("-", "logs", err.Error())
+			a.notifyStatus("pdf-watcher", i18n.T("action.openFailed"))
+		}
+	})
 
 	mHelp := systray.AddMenuItem(i18n.T("tray.help"), "")
 	mRaw := mHelp.AddSubMenuItem(i18n.T("tray.rawConfig"), "")
-	mRaw.Click(func() { _ = win.OpenNotepad(a.cfg.Path()) })
+	mRaw.Click(func() {
+		if err := win.OpenNotepad(a.cfg.Path()); err != nil {
+			a.log.Error("-", "settings", err.Error())
+			a.notifyStatus("pdf-watcher", i18n.T("action.openFailed"))
+		}
+	})
 	mGuideZh := mHelp.AddSubMenuItem(i18n.T("tray.openGuideZh"), "")
 	mGuideZh.Click(func() { go a.openGuide("zh") })
 	mGuideEn := mHelp.AddSubMenuItem(i18n.T("tray.openGuideEn"), "")
@@ -253,11 +341,7 @@ func (a *App) rebuildMenu() {
 
 	autoOn := win.AutoStartEnabledReg(config.AppName)
 	mAuto := systray.AddMenuItemCheckbox(i18n.T("tray.autoStart"), "", autoOn)
-	mAuto.Click(func() {
-		next := !win.AutoStartEnabledReg(config.AppName)
-		_ = a.cfg.Update(func(c *config.Config) { c.System.AutoStart = next })
-		a.rebuildMenu()
-	})
+	mAuto.Click(func() { go a.toggleAutoStart() })
 
 	systray.AddSeparator()
 	mQuit := systray.AddMenuItem(i18n.T("tray.quit"), "")
@@ -325,7 +409,11 @@ func (a *App) showReview(r index.Review) {
 }
 
 func (a *App) setLang(lang string) {
-	_ = a.cfg.Update(func(c *config.Config) { c.UI.Language = lang })
+	if err := a.cfg.Update(func(c *config.Config) { c.UI.Language = lang }); err != nil {
+		a.log.Error("-", "language", err.Error())
+		a.notifyStatus("pdf-watcher", i18n.T("action.changeFailed"))
+		return
+	}
 	i18n.Set(lang)
 	a.rebuildMenu()
 }
@@ -336,6 +424,7 @@ func (a *App) openGuide(which string) {
 	zhPath, enPath, err := assets.EnsureGuides(a.cfg.Dir())
 	if err != nil {
 		a.log.Error("-", "guide", err.Error())
+		a.notifyStatus("pdf-watcher", i18n.T("action.openFailed"))
 		return
 	}
 	path := enPath
@@ -344,6 +433,7 @@ func (a *App) openGuide(which string) {
 	}
 	if err := win.OpenNotepad(path); err != nil {
 		a.log.Error("-", "guide", err.Error())
+		a.notifyStatus("pdf-watcher", i18n.T("action.openFailed"))
 	}
 }
 
@@ -391,10 +481,20 @@ func (a *App) renameCollections(renames []config.CollRename) {
 
 func (a *App) addWatch() {
 	dir, err := win.PickFolder(i18n.T("tray.addWatch"))
-	if err != nil || dir == "" {
+	if err != nil {
+		a.log.Error("-", "watch", err.Error())
+		a.notifyStatus("pdf-watcher", i18n.T("action.folderFailed"))
 		return
 	}
-	_ = a.cfg.Update(func(c *config.Config) {
+	if dir == "" {
+		return
+	}
+	duplicate := false
+	if err := a.cfg.Update(func(c *config.Config) {
+		if _, exists := config.FindWatchDir(c.WatchDirs, dir); exists {
+			duplicate = true
+			return
+		}
 		for i := range c.WatchDirs {
 			if c.WatchDirs[i].Path == "" {
 				c.WatchDirs[i] = config.WatchDir{Path: dir, Enable: true}
@@ -402,36 +502,87 @@ func (a *App) addWatch() {
 			}
 		}
 		c.WatchDirs = append(c.WatchDirs, config.WatchDir{Path: dir, Enable: true})
-	})
-	_ = a.reconcileCollections()
+	}); err != nil {
+		a.log.Error(dir, "watch", err.Error())
+		a.notifyStatus("pdf-watcher", i18n.T("action.folderFailed"))
+		return
+	}
+	if duplicate {
+		a.notifyStatus("pdf-watcher", i18n.T("action.folderExists"))
+		return
+	}
+	if err := a.reconcileCollections(); err != nil {
+		a.log.Warn(dir, "collection", err.Error())
+	}
+	if !a.watch.IsWatching(dir) {
+		a.notifyStatus("pdf-watcher", i18n.T("action.folderFailed"))
+		return
+	}
+	a.notifyStatus(i18n.T("action.folderAdded"), dir)
 }
 
 func (a *App) setDirEnable(i int, enable bool) {
-	_ = a.cfg.Update(func(c *config.Config) {
+	path := ""
+	if err := a.cfg.Update(func(c *config.Config) {
 		if i >= 0 && i < len(c.WatchDirs) {
+			path = c.WatchDirs[i].Path
 			c.WatchDirs[i].Enable = enable
 		}
-	})
-	_ = a.reconcileCollections()
+	}); err != nil {
+		a.log.Error(path, "watch", err.Error())
+		a.notifyStatus("pdf-watcher", i18n.T("action.folderFailed"))
+		return
+	}
+	if path == "" {
+		return
+	}
+	if err := a.reconcileCollections(); err != nil {
+		a.log.Warn(path, "collection", err.Error())
+	}
+	key := "action.folderPaused"
+	if enable {
+		if !a.watch.IsWatching(path) {
+			a.notifyStatus("pdf-watcher", i18n.T("action.folderFailed"))
+			return
+		}
+		key = "action.folderResumed"
+	}
+	a.notifyStatus(i18n.T(key), path)
 }
 
 func (a *App) removeDir(i int) {
-	_ = a.cfg.Update(func(c *config.Config) {
+	path := ""
+	if err := a.cfg.Update(func(c *config.Config) {
 		if i >= 0 && i < len(c.WatchDirs) {
+			path = c.WatchDirs[i].Path
 			c.WatchDirs = append(c.WatchDirs[:i], c.WatchDirs[i+1:]...)
 		}
-	})
-	_ = a.reconcileCollections()
+	}); err != nil {
+		a.log.Error(path, "watch", err.Error())
+		a.notifyStatus("pdf-watcher", i18n.T("action.folderFailed"))
+		return
+	}
+	if path == "" {
+		return
+	}
+	if err := a.reconcileCollections(); err != nil {
+		a.log.Warn(path, "collection", err.Error())
+	}
+	a.notifyStatus(i18n.T("action.folderRemoved"), path)
 }
 
 func (a *App) exportCollectionsCSV() {
+	fail := func(err error) {
+		a.log.Error("-", "collections", err.Error())
+		a.notifyStatus("pdf-watcher", i18n.T("action.exportFailed"))
+	}
 	if _, err := a.zc.Probe(); err != nil {
-		a.log.Error("-", "collections", "Zotero unavailable: "+err.Error())
+		fail(fmt.Errorf("Zotero unavailable: %w", err))
 		return
 	}
 	cols, err := a.zc.ListCollectionsParsed()
 	if err != nil {
-		a.log.Error("-", "collections", err.Error())
+		fail(err)
 		return
 	}
 	byKey := make(map[string]zotero.Collection, len(cols))
@@ -457,13 +608,13 @@ func (a *App) exportCollectionsCSV() {
 	outPath := filepath.Join(a.cfg.Dir(), "zotero-collections.csv")
 	f, err := os.Create(outPath)
 	if err != nil {
-		a.log.Error("-", "collections", err.Error())
+		fail(err)
 		return
 	}
 	// UTF-8 BOM so Excel on Chinese Windows shows Chinese correctly.
 	if _, err := f.Write([]byte{0xEF, 0xBB, 0xBF}); err != nil {
 		_ = f.Close()
-		a.log.Error("-", "collections", err.Error())
+		fail(err)
 		return
 	}
 	w := csv.NewWriter(f)
@@ -473,26 +624,38 @@ func (a *App) exportCollectionsCSV() {
 	}
 	w.Flush()
 	cerr := w.Error()
-	_ = f.Close()
+	closeErr := f.Close()
 	if cerr != nil {
-		a.log.Error("-", "collections", cerr.Error())
+		fail(cerr)
+		return
+	}
+	if closeErr != nil {
+		fail(closeErr)
 		return
 	}
 	a.log.Infof("-", "collections", "exported=%s count=%d", outPath, len(cols))
 	if err := win.OpenFile(outPath); err != nil {
-		a.log.Error("-", "collections", err.Error())
+		fail(err)
 	}
 }
 
 func (a *App) watchConfigFile() {
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
+		a.log.Error(a.cfg.Path(), "config", err.Error())
+		a.notifyStatus("pdf-watcher", i18n.T("action.configFailed"))
 		return
 	}
-	_ = w.Add(filepath.Dir(a.cfg.Path()))
+	if err := w.Add(filepath.Dir(a.cfg.Path())); err != nil {
+		a.log.Error(a.cfg.Path(), "config", err.Error())
+		a.notifyStatus("pdf-watcher", i18n.T("action.configFailed"))
+		_ = w.Close()
+		return
+	}
 	deb := config.Debounce(400*time.Millisecond, func() {
 		if err := a.cfg.ReloadFromDisk(); err != nil {
 			a.log.Error(a.cfg.Path(), "config", err.Error())
+			a.notifyStatus("pdf-watcher", i18n.T("action.configFailed"))
 		}
 	})
 	for {

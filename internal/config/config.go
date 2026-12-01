@@ -18,7 +18,6 @@ const AppName = "pdf-watcher"
 
 // AI configures the Responses models used to read title and identifier hints.
 type AI struct {
-	Enable         bool           `yaml:"enable"`
 	DefaultProfile string         `yaml:"defaultProfile"`
 	Profiles       []ModelProfile `yaml:"profiles"` // ordered fallback candidates
 }
@@ -43,9 +42,6 @@ func (p *ModelProfile) UnmarshalYAML(node *yaml.Node) error {
 }
 
 func (a AI) ActiveProfiles() []ModelProfile {
-	if !a.Enable {
-		return nil
-	}
 	var active []ModelProfile
 	for _, profile := range a.Profiles {
 		if !profile.Enable || strings.TrimSpace(profile.APIKey) == "" {
@@ -76,12 +72,13 @@ type WatchDir struct {
 }
 
 type System struct {
-	AutoVerified    bool `yaml:"autoVerified"`
-	AutoStart       bool `yaml:"autoStart"`
-	StableWaitMs    int  `yaml:"stableWaitMs"`
-	StablePollMs    int  `yaml:"stablePollMs"`
-	StableTimeoutMs int  `yaml:"stableTimeoutMs"`
-	MaxQueue        int  `yaml:"maxQueue"`
+	AutoVerified     bool `yaml:"autoVerified"`
+	AutoStart        bool `yaml:"autoStart"`
+	LogRetentionDays int  `yaml:"logRetentionDays"`
+	StableWaitMs     int  `yaml:"stableWaitMs"`
+	StablePollMs     int  `yaml:"stablePollMs"`
+	StableTimeoutMs  int  `yaml:"stableTimeoutMs"`
+	MaxQueue         int  `yaml:"maxQueue"`
 }
 
 type PubMed struct {
@@ -131,7 +128,7 @@ func AppDir() (string, error) {
 func Default() Config {
 	return Config{
 		AI: AI{
-			Enable: true, DefaultProfile: "deepseek",
+			DefaultProfile: "deepseek",
 			Profiles: []ModelProfile{{ID: "deepseek", Provider: "deepseek", Enable: true,
 				Model: "deepseek-flash", TimeoutSec: 30,
 			}},
@@ -148,11 +145,12 @@ func Default() Config {
 			{Path: "", Enable: true, CollectionID: ""},
 		},
 		System: System{
-			AutoStart:       true,
-			StableWaitMs:    3000,
-			StablePollMs:    500,
-			StableTimeoutMs: 120000,
-			MaxQueue:        200,
+			AutoStart:        true,
+			LogRetentionDays: 30,
+			StableWaitMs:     60000,
+			StablePollMs:     500,
+			StableTimeoutMs:  120000,
+			MaxQueue:         200,
 		},
 		Index: IndexCfg{RetentionDays: 0},
 		UI:    UI{Language: ""},
@@ -228,14 +226,20 @@ func normalize(c *Config) {
 	if c.PubMed.TimeoutSec <= 0 {
 		c.PubMed.TimeoutSec = 30
 	}
-	if c.System.StableWaitMs <= 0 {
-		c.System.StableWaitMs = 3000
+	if c.System.LogRetentionDays < 0 {
+		c.System.LogRetentionDays = 30
+	}
+	if c.System.StableWaitMs < 60000 {
+		c.System.StableWaitMs = 60000
 	}
 	if c.System.StablePollMs <= 0 {
 		c.System.StablePollMs = 500
 	}
 	if c.System.StableTimeoutMs <= 0 {
 		c.System.StableTimeoutMs = 120000
+	}
+	if c.System.StableTimeoutMs <= c.System.StableWaitMs {
+		c.System.StableTimeoutMs = c.System.StableWaitMs + 60000
 	}
 	if c.System.MaxQueue <= 0 {
 		c.System.MaxQueue = 200

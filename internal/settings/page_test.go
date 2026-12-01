@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"pdf-watcher/internal/config"
+	"pdf-watcher/internal/logx"
 )
 
 func TestSettingsProtectSecretsAndSwitchProvider(t *testing.T) {
@@ -54,9 +55,11 @@ func TestSettingsProtectSecretsAndSwitchProvider(t *testing.T) {
 	}
 	f.Profiles[0].Provider = "openai"
 	f.Profiles[0].Model = "vision"
+	f.Profiles[0].Key = "new-openai-secret"
 	f.WatchDirs[0].IgnoreNames = []string{"Drafts"}
 	f.WatchDirs[0].CollectionID = "FORGED"
-	f.System.StableWaitMs = 6000
+	f.System.StableWaitMs = 60000
+	f.System.LogRetentionDays = 7
 	f.Index.RetentionDays = 300
 	f.PubMed.Tool = "paper-test"
 	body, _ := json.Marshal(f)
@@ -66,11 +69,11 @@ func TestSettingsProtectSecretsAndSwitchProvider(t *testing.T) {
 	if w := req("POST", "token", "http://"+host, body); w.Code != 204 {
 		t.Fatalf("save: %d %s", w.Code, w.Body)
 	}
-	if cfg.Get().AI.Profiles[0].APIKey != "" || cfg.Get().AI.Profiles[0].Provider != "openai" || cfg.Get().Zotero.APIKey != "zotero-secret" {
+	if cfg.Get().AI.Profiles[0].APIKey != "new-openai-secret" || cfg.Get().AI.Profiles[0].Provider != "openai" || cfg.Get().Zotero.APIKey != "zotero-secret" {
 		t.Fatal("incorrect key handling")
 	}
 	c := cfg.Get()
-	if c.WatchDirs[0].CollectionID != "ORIGINAL" || c.WatchDirs[0].IgnoreNames[0] != "Drafts" || c.System.StableWaitMs != 6000 || c.Index.RetentionDays != 300 || c.PubMed.Tool != "paper-test" {
+	if c.WatchDirs[0].CollectionID != "ORIGINAL" || c.WatchDirs[0].IgnoreNames[0] != "Drafts" || c.System.StableWaitMs != 60000 || c.System.LogRetentionDays != 7 || c.Index.RetentionDays != 300 || c.PubMed.Tool != "paper-test" {
 		t.Fatal("incorrect YAML settings")
 	}
 	if req("POST", "token", "http://"+host, body).Code != 409 {
@@ -78,6 +81,38 @@ func TestSettingsProtectSecretsAndSwitchProvider(t *testing.T) {
 	}
 	if err := cfg.ReloadFromDisk(); err != nil || cfg.Get().AI.Profiles[0].Model != "vision" {
 		t.Fatalf("reload %v", err)
+	}
+}
+
+func TestTodayLogsRequireSettingsToken(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	cfg, err := config.LoadOrCreate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger, err := logx.New(cfg.LogsDir(), 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+	logger.Info("paper.pdf", "watch", "added")
+	const host = "127.0.0.1:12345"
+	h := (&Page{Logs: logger}).handler(host, "token", cfg)
+	request := func(token string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "http://"+host+"/logs/today", nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	if request("").Code != 403 {
+		t.Fatal("log endpoint leaked without token")
+	}
+	w := request("token")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"message":"added"`) {
+		t.Fatalf("today's log unavailable: %d %s", w.Code, w.Body.String())
 	}
 }
 
@@ -124,8 +159,15 @@ func TestModelProfilesKeepCredentialsAndOrderAfterReload(t *testing.T) {
 	}
 	f = editable(cfg.Get())
 	view, _ := json.Marshal(f)
-	if strings.Contains(string(view), "-key") {
-		t.Fatal("exposed saved key")
+	for _, full := range []string{"initial-key", "first-key", "second-key"} {
+		if strings.Contains(string(view), full) {
+			t.Fatal("exposed saved key")
+		}
+	}
+	for _, p := range f.Profiles {
+		if !p.HasKey || p.KeySuffix != "-key" {
+			t.Fatalf("missing saved-key suffix for %s", p.ID)
+		}
 	}
 	f.Profiles[2].Disabled = true
 	f.Profiles[1].ClearKey = true
@@ -143,10 +185,9 @@ func TestModelProfilesKeepCredentialsAndOrderAfterReload(t *testing.T) {
 		t.Fatal("removing original entry lost profile identity")
 	}
 	f = editable(cfg.Get())
-	f.Enabled = false
-	save(f)
-	if len(cfg.Get().AI.ActiveProfiles()) != 0 {
-		t.Fatal("global AI switch ignored")
+	f.Profiles[0].Disabled = true
+	if _, err := f.modelSettings(cfg.Get().AI); err == nil {
+		t.Fatal("accepted settings with no enabled AI profile")
 	}
 }
 

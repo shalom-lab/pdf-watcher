@@ -10,15 +10,15 @@ import (
 type ExclusiveOpener func(path string) error
 
 type Options struct {
-	Wait     time.Duration
-	Poll     time.Duration
-	Timeout  time.Duration
+	Wait      time.Duration
+	Poll      time.Duration
+	Timeout   time.Duration
 	Exclusive ExclusiveOpener
 }
 
 func WaitReady(path string, opt Options) error {
 	if opt.Wait <= 0 {
-		opt.Wait = 3 * time.Second
+		opt.Wait = time.Minute
 	}
 	if opt.Poll <= 0 {
 		opt.Poll = 500 * time.Millisecond

@@ -24,7 +24,7 @@ func TestSavePreservesYAMLCommentsAndExternalEdits(t *testing.T) {
 	err = cfg.Update(func(c *Config) {
 		c.AI.Profiles[0].Model = "new-model"
 		c.WatchDirs[0].Enable = false
-		c.System.StableWaitMs = 5678
+		c.System.StableWaitMs = 60000
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +42,7 @@ func TestSavePreservesYAMLCommentsAndExternalEdits(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := cfg.Get()
-	if !c.AI.Enable || c.AI.Profiles[0].APIKey != "offline-key" || c.AI.Profiles[0].Model != "new-model" || c.System.StableWaitMs != 5678 || c.WatchDirs[0].CollectionID != "ABC" || c.WatchDirs[0].Enable {
+	if c.AI.Profiles[0].APIKey != "offline-key" || c.AI.Profiles[0].Model != "new-model" || c.System.StableWaitMs != 60000 || c.WatchDirs[0].CollectionID != "ABC" || c.WatchDirs[0].Enable {
 		t.Fatal("wrong values after round trip")
 	}
 }
@@ -74,5 +74,19 @@ func TestFreshSettingsIgnorePreviousConfig(t *testing.T) {
 	b, err = os.ReadFile(cfg.Path())
 	if err != nil || strings.Contains(string(b), "example-old-key") || !strings.Contains(string(b), "profiles:") {
 		t.Fatal("unexpected initial profile settings")
+	}
+}
+
+func TestLegacyShortStableWaitIsRaisedToOneMinute(t *testing.T) {
+	cfg, err := parseConfig([]byte("system:\n  stableWaitMs: 3000\n  stableTimeoutMs: 5000\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.System.StableWaitMs != 60000 || cfg.System.StableTimeoutMs <= cfg.System.StableWaitMs || cfg.System.LogRetentionDays != 30 {
+		t.Fatalf("invalid debounce window: %+v", cfg.System)
+	}
+	keepAll, err := parseConfig([]byte("system:\n  logRetentionDays: 0\n"))
+	if err != nil || keepAll.System.LogRetentionDays != 0 {
+		t.Fatalf("explicit log retention setting was lost: %+v %v", keepAll.System, err)
 	}
 }

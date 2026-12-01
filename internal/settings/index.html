@@ -19,12 +19,13 @@
     <button type="button" role="tab" id="tab-library" aria-controls="panel-library" aria-selected="false" tabindex="-1" data-en="Library">文献服务</button>
     <button type="button" role="tab" id="tab-folders" aria-controls="panel-folders" aria-selected="false" tabindex="-1" data-en="Folders">监听目录</button>
     <button type="button" role="tab" id="tab-system" aria-controls="panel-system" aria-selected="false" tabindex="-1" data-en="System">系统设置</button>
+    <button type="button" role="tab" id="tab-logs" aria-controls="panel-logs" aria-selected="false" tabindex="-1" data-en="Logs">运行日志</button>
     <button type="button" role="tab" id="tab-guide" aria-controls="panel-guide" aria-selected="false" tabindex="-1" data-en="Parameter guide">参数说明</button>
   </nav>
   <form id="settings" novalidate>
     <fieldset id="fields" disabled>
       <section role="tabpanel" id="panel-ai" aria-labelledby="tab-ai" >
-        <div class="heading"><h2 data-en="Model connection">模型连接</h2><label class="inline"><input id="enabled" type="checkbox" ><span data-en="Enable AI">启用 AI</span></label></div>
+        <div class="heading"><h2 data-en="Model connection">模型连接</h2></div>
         <p data-en="The default model runs first. If it fails, enabled alternatives are tried in list order. Citation fields come from Crossref or PubMed.">优先使用默认模型。调用失败后，按列表顺序尝试其他已启用的配置。引用字段取自 Crossref 或 PubMed。</p>
         <label><span data-en="Model configurations">模型配置</span><select id="profileSelect"></select></label>
         <div class="profile-actions">
@@ -68,10 +69,18 @@
         <label class="inline"><input id="autoVerified" type="checkbox"><span data-en="Automatically import verified records">已核验文献自动入库</span></label>
         <label><span data-en="Interface language">界面语言</span><select id="language"><option value="" data-en="System default">跟随系统</option><option value="zh-CN">中文</option><option value="en">English</option></select></label>
         <h2 class="subhead" data-en="File processing">文件处理</h2>
-        <div class="row"><label><span data-en="Stable window (ms)">写稳等待（毫秒）</span><input id="stableWait" type="number" min="1" step="1" required></label><label><span data-en="Poll interval (ms)">检测间隔（毫秒）</span><input id="stablePoll" type="number" min="1" step="1" required></label></div>
+        <div class="row"><label><span data-en="Stable window (ms)">写稳等待（毫秒）</span><input id="stableWait" type="number" min="60000" step="1" required></label><label><span data-en="Poll interval (ms)">检测间隔（毫秒）</span><input id="stablePoll" type="number" min="1" step="1" required></label></div>
         <div class="row"><label><span data-en="Wait timeout (ms)">等待上限（毫秒）</span><input id="stableTimeout" type="number" min="1" step="1" required></label><label><span data-en="Queue capacity">队列上限</span><input id="maxQueue" type="number" min="1" step="1" required></label></div>
         <label><span data-en="Index match window (days)">索引匹配天数</span><input id="retention" type="number" min="0" step="1" required></label>
         <small data-en="0 includes all indexed imports. Shorter windows can cause older files to be imported again.">0 表示匹配全部入库历史。缩短窗口后，较早的文件可能再次入库。</small>
+        <label><span data-en="Log retention (days)">日志保留天数</span><input id="logRetention" type="number" min="0" step="1" required></label>
+        <small data-en="The default is 30 days. Zero keeps all daily logs. Only old YYYY-MM-DD.log files in the logs folder are removed.">默认保留 30 天；填 0 则不自动删除。只清理日志目录中较早的 YYYY-MM-DD.log 文件。</small>
+      </section>
+      <section role="tabpanel" id="panel-logs" aria-labelledby="tab-logs" hidden>
+        <div class="heading"><h2><span data-en="Today's log">当日日志</span> <small id="logDate"></small></h2><div class="profile-actions"><button type="button" class="secondary" id="refreshLogs" data-en="Refresh">刷新</button><button type="button" class="secondary" id="copyLogs" data-en="Copy" disabled>复制</button><button type="button" class="secondary" id="openLogs" data-en="Open folder">打开目录</button></div></div>
+        <p data-en="Updates every 5 seconds while this tab is open. Shows the latest 200 entries; open the folder for full daily logs.">打开此页时每 5 秒更新，显示最近 200 条；完整日志可从目录中查看。</p>
+        <small id="logStatus" role="status"></small>
+        <div id="logList" class="logs-list"></div>
       </section>
       <section role="tabpanel" id="panel-guide" aria-labelledby="tab-guide" hidden>
         <details id="guide-ai" name="parameter-group" open>
@@ -83,11 +92,11 @@
             </div>
             <div>
               <dt><span data-en="Configuration ID and availability">配置标识与启停</span> <code>ai.profiles[].id</code> <code>ai.profiles[].enable</code></dt>
-              <dd data-en="An ID identifies a saved configuration even when multiple entries use the same provider. The app assigns this ID. It skips disabled entries and entries with no key, including the default. Turning off Enable AI skips the entire list.">即使多项使用同一家服务商，程序也会通过自动分配的 ID 区分各自的密钥。停用或未填密钥的配置会被跳过，默认项也一样。「启用 AI」是整组配置的总开关。</dd>
+              <dd data-en="The app assigns an ID to each configuration. Disabled profiles are skipped. At least one enabled profile with a key is required for identification.">程序自动分配配置标识。停用的备用模型会被跳过。识别至少需要一项启用且有密钥的模型。</dd>
             </div>
             <div>
-              <dt><span data-en="Enable AI">启用 AI</span> <code>ai.enable</code></dt>
-              <dd data-en="When local clues are insufficient, the model helps identify the title, DOI or PubMed ID (PMID). Verified citation fields come from Crossref or PubMed. With AI off, the app can still look up local clues in these catalogues.">本地线索不足时，模型帮助辨认标题、DOI 或 PubMed 编号（PMID）。引用字段来自核验过的 Crossref 或 PubMed 记录。关闭 AI 后，程序仍能用本地提取的线索查询题录库。</dd>
+              <dt><span data-en="Model identification">模型识别</span> <code>ai.profiles</code></dt>
+              <dd data-en="Every file uses a model to identify its own title and identifiers. Citation fields come from a matching Crossref or PubMed record.">每份文件都由模型辨认本文题名与编号，引用字段取自匹配的 Crossref 或 PubMed 记录。</dd>
             </div>
             <div>
               <dt><span data-en="Provider and API key">服务商与密钥</span> <code>ai.profiles[].provider</code> <code>ai.profiles[].apiKey</code></dt>
@@ -164,11 +173,11 @@
             </div>
             <div>
               <dt><span data-en="Stable window (ms)">写稳等待（毫秒）</span> <code>system.stableWaitMs</code></dt>
-              <dd data-en="By default, size and modification time must stay steady for 3,000 ms before the app tries to open the file exclusively. A detected change during copying restarts this window.">默认要求大小和修改时间连续 3,000 毫秒保持稳定，然后尝试独占打开文件。复制过程中只要检测到变化，就会重新计时。</dd>
+                <dd data-en="Size and modification time must stay steady for at least 60,000 ms before the app tries to open the file exclusively. A detected change restarts this window.">文件大小和修改时间至少连续 60,000 毫秒不变后，程序才尝试独占打开。检测到变化会重新计时。</dd>
             </div>
             <div>
               <dt><span data-en="Wait timeout (ms)">等待上限（毫秒）</span> <code>system.stableTimeoutMs</code></dt>
-              <dd data-en="Total time allowed for one file to finish writing and become available. The default is 120,000 ms, or 2 minutes. If the file is still unavailable, the app skips this attempt and logs the timeout.">单个文件等待写完并解除占用的总时限。默认 120,000 毫秒，即 2 分钟。到时仍未就绪，会跳过本次处理并记录日志。</dd>
+                <dd data-en="Maximum time for one stability attempt. The default is 120,000 ms (2 minutes). If the file is still changing, the app logs a timeout and retries later.">单次写稳等待上限默认 120,000 毫秒（2 分钟）。到时仍在变化，程序记录超时并稍后重试。</dd>
             </div>
             <div>
               <dt><span data-en="Queue capacity">队列上限</span> <code>system.maxQueue</code></dt>
@@ -177,6 +186,10 @@
             <div>
               <dt><span data-en="Index match window (days)">索引匹配天数</span> <code>index.retentionDays</code></dt>
               <dd data-en="Duplicate checks and later attachments use this app’s index, measured from import time. Zero includes all history. With 30 days, a 40-day-old record is outside the window and a supplement may create a separate item. Changing the window preserves index entries and Zotero items.">去重和后补附件时，按入库时间查本程序的索引。0 表示查全部历史，设为 30 时，40 天前的记录会被排除，补传附件可能另建条目。调整天数会保留索引和 Zotero 文献。</dd>
+            </div>
+            <div>
+              <dt><span data-en="Log retention (days)">日志保留天数</span> <code>system.logRetentionDays</code></dt>
+              <dd data-en="Keep the latest 30 calendar days by default. Zero disables automatic deletion. Cleanup runs at startup, on a new log day, and when this setting changes. It only removes dated .log files from the app's logs folder; it never touches the SQLite index.">默认保留最近 30 个自然日。0 表示不自动清理。启动、新日志日和修改此项时执行清理；只删除本程序日志目录内按日期命名的 .log 文件，不影响 SQLite 索引。</dd>
             </div>
           </dl>
         </details>

@@ -56,6 +56,10 @@ func frontMatter(text string) string {
 
 func (r *Resolver) ResolveFull(in ResolveInput) Record {
 	front := frontMatter(in.Text)
+	if front == "" && in.LayoutPage != nil {
+		front = frontMatter(in.LayoutPage())
+		in.LayoutPage = nil
+	}
 	title := strings.TrimSpace(in.Title)
 	header := titleKey(front)
 	ids := MergeIDs(ExtractIDs(in.Subject), ExtractIDs(front))
@@ -76,11 +80,28 @@ func (r *Resolver) ResolveFull(in ResolveInput) Record {
 		}
 		return false
 	}
+	hints, hasPage, aiErr := r.modelHints(in, front)
+	if aiErr != nil {
+		return reviewRecord(in.Path, "AI identification failed: "+aiErr.Error())
+	}
+	if hints == (searchHints{}) {
+		return reviewRecord(in.Path, "AI did not identify this document")
+	}
+	modelSupports := func(rec Record) bool {
+		if rec.Title == "" {
+			return false
+		}
+		if usefulTitle(hints.Title) && titleKey(hints.Title) == titleKey(rec.Title) {
+			return true
+		}
+		candidate := hints.identifiers(front, hasPage)
+		return candidate != (IDs{}) && confirmsIDs(rec, candidate)
+	}
 	rec, err := r.lookupIDs(ids)
 	if err != nil {
 		return reviewRecord(in.Path, err.Error())
 	}
-	if supported(rec) {
+	if supported(rec) && modelSupports(rec) {
 		return rec
 	}
 
@@ -88,7 +109,7 @@ func (r *Resolver) ResolveFull(in ResolveInput) Record {
 		if layout := frontMatter(in.LayoutPage()); layout != "" {
 			front = layout
 			header = titleKey(front)
-			if supported(rec) {
+			if supported(rec) && modelSupports(rec) {
 				return rec
 			}
 			layoutIDs := MergeIDs(ExtractIDs(in.Subject), ExtractIDs(front))
@@ -100,7 +121,7 @@ func (r *Resolver) ResolveFull(in ResolveInput) Record {
 					return reviewRecord(in.Path, err.Error())
 				}
 				rec = hit
-				if supported(hit) {
+				if supported(hit) && modelSupports(hit) {
 					return hit
 				}
 			}
@@ -108,7 +129,6 @@ func (r *Resolver) ResolveFull(in ResolveInput) Record {
 	}
 	// Only catalogue records corroborated by the document can become citations.
 	var modelTitle string
-	hints, hasPage, aiErr := r.modelHints(in, front)
 	if hints != (searchHints{}) {
 		visual := hasPage && usefulTitle(hints.Title) && strings.TrimSpace(hints.FirstAuthorLastName) != ""
 		if usefulTitle(hints.Title) && strings.Contains(header, titleKey(hints.Title)) {
@@ -129,7 +149,7 @@ func (r *Resolver) ResolveFull(in ResolveInput) Record {
 				return hit
 			}
 		}
-		if visual && modelTitle == "" {
+		if usefulTitle(hints.Title) && hints.FirstAuthorLastName != "" {
 			hit, err := r.lookupTitle(hints.Title)
 			if err != nil {
 				return reviewRecord(in.Path, err.Error())
@@ -152,15 +172,12 @@ func (r *Resolver) ResolveFull(in ResolveInput) Record {
 		if err != nil {
 			return reviewRecord(in.Path, err.Error())
 		}
-		if !supported(hit) || !confirmsIDs(hit, ids) {
+		if !supported(hit) || !modelSupports(hit) || !confirmsIDs(hit, ids) {
 			continue
 		}
 		if authorInHeader(hit, front) {
 			return hit
 		}
-	}
-	if aiErr != nil {
-		return reviewRecord(in.Path, NoMatch+"; AI assist: "+aiErr.Error())
 	}
 	return reviewRecord(in.Path, NoMatch)
 }
@@ -168,6 +185,12 @@ func (r *Resolver) ResolveFull(in ResolveInput) Record {
 // Try each configured model once. A valid reply ends failover. Conflicting
 // catalogue evidence is handled by the resolver, never by polling more models.
 func (r *Resolver) modelHints(in ResolveInput, front string) (searchHints, bool, error) {
+	if len(r.Models) == 0 {
+		return searchHints{}, false, errors.New("configure an AI model and API key")
+	}
+	if in.PDFPath == "" && front == "" {
+		return searchHints{}, false, errors.New("no text available for AI identification")
+	}
 	var lastErr error
 	for _, model := range r.Models {
 		var err error

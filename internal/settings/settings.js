@@ -9,6 +9,9 @@ let selected;
 let defaultID;
 let english = !navigator.language.startsWith("zh");
 let probeSerial = 0;
+let logsBusy = false;
+let lastLogSignature = "";
+let lastLogEntries = [];
 const t = (zh, en) => english ? en : zh;
 
 function translate(root = document) {
@@ -24,15 +27,17 @@ function activate(tab) {
   const viewingGuide = tab.id === "tab-guide";
   if (viewingGuide) {
     const previous = tabs.find(item => item.getAttribute("aria-selected") === "true");
-    if (previous && previous !== tab) el("guide-" + previous.id.slice(4)).open = true;
+    const section = previous && el("guide-" + previous.id.slice(4));
+    if (section) section.open = true;
   }
-  el("saveSettings").hidden = viewingGuide;
+  el("saveSettings").hidden = viewingGuide || tab.id === "tab-logs";
   for (const item of tabs) {
     const active = item === tab;
     item.setAttribute("aria-selected", String(active));
     item.tabIndex = active ? 0 : -1;
     el(item.getAttribute("aria-controls")).hidden = !active;
   }
+  if (tab.id === "tab-logs") refreshLogs();
 }
 for (const [i, tab] of tabs.entries()) {
   tab.onclick = () => activate(tab);
@@ -49,6 +54,7 @@ for (const [i, tab] of tabs.entries()) {
 function errorText(code, status) {
   const messages = {
     openYaml: t("记事本未能打开 settings.yaml。", "Notepad could not open settings.yaml."),
+    openLogs: t("未能打开日志目录。", "Could not open the logs folder."),
     key: t("请填写该服务商的 API 密钥。", "Enter the provider API key."),
     model: t("请先选择模型。", "Select a model first."),
     endpoint: t("请选择 OpenAI 或 DeepSeek 后重试。", "Select OpenAI or DeepSeek and try again."),
@@ -78,6 +84,68 @@ async function api(path, body) {
     throw new Error(errorText(info.error, info.upstream || response.status));
   }
   return response;
+}
+
+async function refreshLogs() {
+  if (logsBusy) return;
+  logsBusy = true;
+  el("refreshLogs").disabled = true;
+  try {
+    const data = await (await api("/logs/today")).json();
+    el("logDate").textContent = data.date;
+    lastLogEntries = data.entries || [];
+    el("copyLogs").disabled = lastLogEntries.length === 0;
+    const signature = JSON.stringify(data);
+    if (signature !== lastLogSignature) {
+      const list = el("logList");
+      const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+      const previousTop = list.scrollTop;
+      const rows = (data.entries || []).map(entry => {
+        const row = document.createElement("article");
+        row.className = "log-entry";
+        const head = document.createElement("div");
+        head.className = "log-head";
+        const time = document.createElement("time");
+        time.textContent = entry.time?.slice(11) || "";
+        const level = document.createElement("strong");
+        level.className = "log-level level-" + (entry.level || "").toLowerCase();
+        level.textContent = entry.level || "";
+        const stage = document.createElement("span");
+        stage.textContent = entry.stage || "";
+        head.append(time, level, stage);
+        row.append(head);
+        if (entry.path && entry.path !== "-") {
+          const path = document.createElement("small");
+          path.className = "log-path";
+          path.textContent = entry.path;
+          row.append(path);
+        }
+        const message = document.createElement("div");
+        message.className = "log-message";
+        message.textContent = entry.message || "";
+        row.append(message);
+        return row;
+      });
+      if (!rows.length) {
+        const empty = document.createElement("p");
+        empty.textContent = t("今天还没有日志。", "No log entries today.");
+        rows.push(empty);
+      }
+      list.replaceChildren(...rows);
+      list.scrollTop = atBottom ? list.scrollHeight : previousTop;
+      lastLogSignature = signature;
+    }
+    if (el("logStatus").dataset.state === "error") {
+      el("logStatus").textContent = "";
+      el("logStatus").dataset.state = "";
+    }
+  } catch (error) {
+    el("logStatus").textContent = error.message;
+    el("logStatus").dataset.state = "error";
+  } finally {
+    logsBusy = false;
+    el("refreshLogs").disabled = false;
+  }
 }
 
 function models(ids, selection) {
@@ -141,12 +209,19 @@ function hints() {
   const provider = el("provider").value;
   const original = originalProfile();
   const existing = original?.HasKey && provider === original.Provider;
+  const typed = el("key").value.trim() !== "";
+  const clearing = el("clearKey").checked;
   el("clearKey").disabled = !existing;
-  el("keyState").textContent = existing
-    ? t("已配置。留空保留现有密钥。", "Saved. Leave blank to keep the key.")
-    : original?.HasKey ? t("更换此配置的服务商后需填入新密钥。", "Enter a new key when changing this configuration’s provider.")
-      : t("填入密钥后可获取模型。", "Enter a key to fetch models.");
-
+  el("key").placeholder = existing && !typed && !clearing ? "••••••••" + (original.KeySuffix || "") : t("输入 API 密钥", "Enter API key");
+  el("keyState").dataset.state = existing && !typed && !clearing ? "saved" : "draft";
+  el("keyState").textContent = clearing
+    ? t("保存后清除已存密钥。", "The saved key will be cleared when you save.")
+    : typed ? existing
+      ? t("新密钥待保存；保存后替换已存密钥。", "New key pending; saving will replace the stored key.")
+      : t("新密钥待保存。", "New key pending; save to store it.")
+    : existing ? t("密钥已保存。留空会继续使用。", "Key saved. Leave blank to keep using it.")
+    : original?.HasKey ? t("已更换服务商，请输入新密钥。", "Provider changed; enter a new key.")
+      : t("尚未配置密钥。", "No key configured yet.");
 }
 
 function invalidateProbe() {
@@ -217,7 +292,6 @@ async function load() {
   saved = await (await api("/config")).json();
   english = !saved.UILanguage.startsWith("zh");
   translate();
-  el("enabled").checked = saved.Enabled;
   profiles = saved.Profiles.map(p => ({...p}));
   defaultID = saved.DefaultProfile;
   editProfile(profiles.find(p => p.ID === selected?.ID) || profiles.find(p => p.ID === defaultID) || profiles[0]);
@@ -236,6 +310,7 @@ async function load() {
   el("stableTimeout").value = saved.System.StableTimeoutMs;
   el("maxQueue").value = saved.System.MaxQueue;
   el("retention").value = saved.Index.RetentionDays;
+  el("logRetention").value = saved.System.LogRetentionDays;
   el("folderList").replaceChildren();
   el("noFolders").hidden = false;
   for (const dir of saved.WatchDirs || []) if (dir.Path) addFolder(dir);
@@ -298,13 +373,61 @@ el("openYaml").onclick = async () => {
 };
 el("test").onclick = () => probe(false);
 el("model").onchange = () => { invalidateProbe(); captureProfile(); profileList(); };
-el("key").oninput = () => { el("clearKey").checked = false; invalidateProbe(); };
-el("clearKey").onchange = () => { if (el("clearKey").checked) el("key").value = ""; invalidateProbe(); };
+el("key").oninput = () => { el("clearKey").checked = false; invalidateProbe(); hints(); };
+el("clearKey").onchange = () => { if (el("clearKey").checked) el("key").value = ""; invalidateProbe(); hints(); };
 el("addFolder").onclick = () => addFolder().focus();
+el("refreshLogs").onclick = refreshLogs;
+el("copyLogs").onclick = async () => {
+  if (!lastLogEntries.length) return;
+  const content = lastLogEntries.map(entry =>
+    [entry.time, entry.level, entry.path, entry.stage, entry.message].join("\t")
+  ).join("\n") + "\n";
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(content);
+    } else {
+      const field = document.createElement("textarea");
+      field.value = content;
+      field.style.position = "fixed";
+      field.style.opacity = "0";
+      document.body.append(field);
+      try {
+        field.select();
+        if (!document.execCommand("copy")) throw new Error("copy failed");
+      } finally {
+        field.remove();
+      }
+    }
+    el("logStatus").textContent = t("已复制 " + lastLogEntries.length + " 条日志。", "Copied " + lastLogEntries.length + " log entries.");
+    el("logStatus").dataset.state = "copied";
+  } catch (error) {
+    el("logStatus").textContent = t("复制失败，请检查浏览器剪贴板权限。", "Could not copy. Check browser clipboard permission.");
+    el("logStatus").dataset.state = "error";
+  }
+};
+el("openLogs").onclick = async () => {
+  el("openLogs").disabled = true;
+  try {
+    await api("/open-logs", {});
+    el("logStatus").textContent = t("已打开日志目录。", "Opened the logs folder.");
+    el("logStatus").dataset.state = "copied";
+  } catch (error) {
+    el("logStatus").textContent = error.message;
+    el("logStatus").dataset.state = "error";
+  } finally {
+    el("openLogs").disabled = false;
+  }
+};
 
 el("settings").onsubmit = async event => {
   event.preventDefault();
   captureProfile();
+  const ready = profiles.some(p => !p.Disabled && (p.Key || (p.HasKey && !p.ClearKey && saved.Profiles.some(old => old.ID === p.ID && old.Provider === p.Provider))));
+  if (!ready) {
+    activate(el("tab-ai"));
+    el("status").textContent = t("请启用至少一项模型并填入 API 密钥。", "Enable at least one model and enter its API key.");
+    return;
+  }
   const incomplete = profiles.find(p => !p.Model || !Number.isInteger(p.TimeoutSec) || p.TimeoutSec < 1);
   if (incomplete) {
     activate(el("tab-ai"));
@@ -322,27 +445,36 @@ el("settings").onsubmit = async event => {
   const dirs = directories();
   const hadFolders = (saved.WatchDirs || []).some(d => d.Path);
   const draft = {
-    Revision: saved.Revision, Enabled: el("enabled").checked, DefaultProfile: defaultID,
+    Revision: saved.Revision, DefaultProfile: defaultID,
     Profiles: profiles.map(({modelList, ...p}) => p), Language: el("language").value,
     LocalAPIURL: el("localURL").value.trim(), DefaultCollectionID: el("defaultCollection").value.trim(),
     PubMed: {Tool: el("tool").value.trim(), Email: el("email").value.trim(), TimeoutSec: number("pubTimeout")},
     WatchDirs: dirs.length || hadFolders ? dirs : saved.WatchDirs,
     System: {AutoVerified: el("autoVerified").checked, AutoStart: el("autoStart").checked, StableWaitMs: number("stableWait"), StablePollMs: number("stablePoll"),
-      StableTimeoutMs: number("stableTimeout"), MaxQueue: number("maxQueue")},
+      StableTimeoutMs: number("stableTimeout"), MaxQueue: number("maxQueue"), LogRetentionDays: number("logRetention")},
     Index: {RetentionDays: number("retention")}
   };
   el("fields").disabled = true;
+  el("saveSettings").textContent = t("保存中…", "Saving…");
+  el("status").textContent = t("正在保存设置…", "Saving settings…");
+  el("status").dataset.state = "working";
   invalidateProbe();
   try {
     await api("/config", draft);
     await load();
     el("status").textContent = t("已保存", "Saved");
+    el("status").dataset.state = "saved";
   } catch (error) {
     el("status").textContent = error.message;
+    el("status").dataset.state = "error";
   } finally {
     el("fields").disabled = false;
+    el("saveSettings").textContent = t("保存设置", "Save settings");
   }
 };
-el("settings").oninput = () => { el("status").textContent = ""; };
+el("settings").oninput = () => { el("status").textContent = ""; el("status").dataset.state = ""; };
 translate();
 load().catch(error => { el("status").textContent = error.message; });
+setInterval(() => {
+  if (!document.hidden && el("tab-logs").getAttribute("aria-selected") === "true") refreshLogs();
+}, 5000);

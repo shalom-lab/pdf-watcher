@@ -6,20 +6,20 @@ Watch a local folder (e.g. Nutstore sync) for new **PDF / DOCX** files, resolve 
 
 1. Install and open **Zotero 10+**
 2. **Settings → Advanced**: enable “Allow other applications on this computer to communicate with Zotero”
-3. Run `pdf-watcher.exe`, find the tray icon (system tray / overflow ^), **right-click** for the menu
+3. Run `pdf-watcher.exe`. The startup notification shows watch status and opens Settings when clicked. Find the tray icon (system tray / overflow ^); **left or right-click** for the menu.
 4. On first write, choose **Always Allow** in the Zotero dialog (not just Allow)
 
 ## Everyday use
 
 1. Tray → **Add folder** (top-level only; subfolders are not watched)
-2. Drop or sync PDF/DOCX into that folder
+2. Drop or sync PDF/DOCX into that folder. Identification begins after the size and modification time remain unchanged for one minute; another change restarts the wait.
 3. Select **View details** in the notification to check the destination collection and open the document or DOI. Choose **Confirm import** or **Attach to existing item**. Dismissed notifications remain available under **Pending review** in the tray after restart.
 4. Collections: **pdf-watcher → folder name** (if two watches share a basename, names become `parent/folder`)
 
 ## Where metadata comes from
 
 - Citation fields come from Crossref or PubMed. A single catalogue match requires supporting evidence in the document. When both catalogues return records, the app cross-checks them.
-- The optional model extracts title and identifier hints from the supplied document. Bibliographic fields come from matching catalogue records. Unresolved imports have a `[待核验]` (needs review) prefix.
+- The required model extracts title and identifier hints from the supplied document. Bibliographic fields come from matching catalogue records. Unresolved imports have a `[待核验]` (needs review) prefix.
 - The app reads the embedded PDF title, identifiers and opening text. For complex layouts, Poppler's optional `pdftotext` on PATH can read the first page locally.
 
 ## Configure the model
@@ -28,13 +28,15 @@ Both providers use the Responses API for testing and recognition. Model discover
 
 Click **Open YAML** at the top right of Settings or choose **Help → Edit YAML** from the tray to open the active `settings.yaml` in Notepad.
 
-Right-click the tray icon and open **Settings → AI models**. Choose **Add** to keep both OpenAI and DeepSeek or several models from the same provider. For each entry, enter its key, select **Fetch models**, choose a model and use **Test model**. Leaving the key blank keeps that entry’s saved key when its provider stays the same.
+Click the tray icon and open **Settings → AI models**. Choose **Add** to keep both OpenAI and DeepSeek or several models from the same provider. For each entry, enter its key, select **Fetch models**, choose a model and use **Test model**. Leaving the key blank keeps that entry’s saved key when its provider stays the same.
 
 Select your preferred entry, choose **Set as default**, then **Save settings**. Each document starts with that entry. A timeout, failed request or empty result moves to the next configuration in list order. Each is tried once. Disabled entries and entries without keys are skipped.
 
-When recognition needs AI, the app uploads the original PDF to the selected provider during recognition, before you confirm the Zotero import. DOCX sends up to 3,000 opening characters. Use a file-capable model (deepseek-flash for DeepSeek). Temporary uploads expire after one hour and the app requests deletion after use. **System → Automatically import verified records** applies to newly verified documents.
+Every document needs an enabled model with an API key. The app uploads the original PDF to the selected provider during recognition, before you confirm the Zotero import. DOCX sends up to 3,000 opening characters. Use a file-capable model (deepseek-flash for DeepSeek). Temporary uploads expire after one hour and the app requests deletion after use. **System → Automatically import verified records** applies to newly verified documents.
 
-Use **Library** for the Zotero local API address, default collection and PubMed settings. Restart after changing the local address. Use **Folders** for paths, watch switches and ignored names. **System** includes language, autostart, file stability, queue capacity and the index match window. Zero days includes all indexed imports. All four tabs use settings.yaml. The first launch creates this file with default settings.
+Use **Library** for the Zotero local API address, default collection and PubMed settings. Restart after changing the local address. Use **Folders** for paths, watch switches and ignored names. **System** includes language, autostart, file stability, queue capacity, index match window and log retention. Zero index days includes all indexed imports. The settings tabs use settings.yaml; the first launch creates it with default settings.
+
+**Logs** shows today's latest 200 entries and refreshes every 5 seconds while open. Use **Open folder** for complete daily files. Logs are kept for 30 days by default; set **Log retention (days)** to 0 to keep them indefinitely. Cleanup only removes old `YYYY-MM-DD.log` files from the logs folder.
 
 Open **Parameter guide** from any settings tab to see its group. Each entry includes the YAML key and explains its effect, such as how the poll interval relates to the stable window or how the index match window affects later attachments.
 

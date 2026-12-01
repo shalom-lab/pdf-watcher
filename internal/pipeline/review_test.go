@@ -93,7 +93,7 @@ func TestReviewPersistsAndResumesWithConfirmedTarget(t *testing.T) {
 		}
 		return store
 	}
-	logger, err := logx.New(dir)
+	logger, err := logx.New(dir, 30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestCollectionPreviewAndApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	logger, err := logx.New(dir)
+	logger, err := logx.New(dir, 30)
 	if err != nil {
 		t.Fatal(err)
 	}

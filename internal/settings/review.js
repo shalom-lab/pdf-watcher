@@ -22,13 +22,30 @@ let busy = false;
 async function act(action,row) {
   if (busy) return;
   busy = true;
+  const block = document.getElementById(row.ID);
+  const feedback = block?.querySelector(".action-status");
+  const buttons = [...(block?.querySelectorAll("button") || [])];
+  const disabled = buttons.map(button => button.disabled);
+  const refresh = document.getElementById("refresh");
+  refresh.disabled = true;
+  buttons.forEach(button => { button.disabled = true; });
   try {
-    notice.textContent = t("处理中…","Working…");
+    const working = action === "approve" ? t("正在入库…","Importing…") : action === "open" ? t("正在打开原件…","Opening document…") : t("正在移除…","Removing…");
+    if (feedback) { feedback.dataset.state = "working"; feedback.textContent = working; }
+    notice.textContent = working;
     await api(action,row);
-    notice.textContent = action === "approve" ? t("已入库","Imported") : action === "open" ? t("已打开原件","Opened document") : t("已移除","Removed");
-  } catch (error) { notice.textContent = error.message; }
-  finally { busy = false; }
-  await load();
+    const done = action === "approve" ? t("已入库","Imported") : action === "open" ? t("已打开原件","Opened document") : t("已移除","Removed");
+    notice.textContent = done;
+    if (feedback) { feedback.dataset.state = "saved"; feedback.textContent = done; }
+    if (action !== "open") await load();
+  } catch (error) {
+    notice.textContent = error.message;
+    if (feedback) { feedback.dataset.state = "error"; feedback.textContent = error.message; }
+  } finally {
+    buttons.forEach((button, i) => { button.disabled = disabled[i]; });
+    refresh.disabled = false;
+    busy = false;
+  }
 }
 function card(row) {
   const block = document.createElement("section");
@@ -59,6 +76,9 @@ function card(row) {
   }
   const buttons = document.createElement("div");
   buttons.className="profile-actions";
+  const feedback = node("p", "");
+  feedback.className = "action-status";
+  feedback.setAttribute("role", "status");
   for (const [action,label] of [
     ["approve",row.TargetKey || row.Supplement ? t("挂到已有条目","Attach to existing item") : t("确认入库","Confirm import")],
     ["open",t("打开原件","Open document")],["discard",t("移除待办","Dismiss")]
@@ -69,7 +89,7 @@ function card(row) {
     button.onclick=()=>act(action,row);
     buttons.append(button);
   }
-  block.append(buttons);
+  block.append(buttons, feedback);
   return block;
 }
 async function load() {

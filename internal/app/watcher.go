@@ -119,3 +119,20 @@ func (h *WatcherHub) Close() {
 		h.w = nil
 	}
 }
+
+func (h *WatcherHub) ActiveCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.dirs)
+}
+
+func (h *WatcherHub) IsWatching(path string) bool {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.dirs[abs]
+	return ok
+}

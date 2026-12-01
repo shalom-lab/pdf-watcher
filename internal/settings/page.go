@@ -19,6 +19,7 @@ import (
 	"pdf-watcher/internal/config"
 	"pdf-watcher/internal/i18n"
 	"pdf-watcher/internal/index"
+	"pdf-watcher/internal/logx"
 	"pdf-watcher/internal/responses"
 	"pdf-watcher/internal/win"
 )
@@ -32,6 +33,8 @@ type Page struct {
 	ReviewAction      func(string, string, string) error
 	RenameCollections func([]config.CollRename)
 	OpenConfig        func(string) error
+	OpenLogs          func(string) error
+	Logs              *logx.Logger
 	mu                sync.Mutex
 	server            *http.Server
 	address           string
@@ -67,7 +70,6 @@ func (p *Page) Close() {
 type form struct {
 	Language, Revision, DefaultProfile string
 	Profiles                           []profileForm
-	Enabled                            bool
 	LocalAPIURL, DefaultCollectionID   string
 	PubMed                             config.PubMed
 	System                             config.System
@@ -79,18 +81,26 @@ type profileForm struct {
 	ID, Provider, Model string
 	TimeoutSec          int
 	Disabled, HasKey    bool
+	KeySuffix           string `json:"KeySuffix,omitempty"`
 	Key                 string `json:"Key,omitempty"`
 	ClearKey            bool   `json:"ClearKey,omitempty"`
+}
+
+func keySuffix(key string) string {
+	if len(key) < 8 {
+		return ""
+	}
+	return key[len(key)-4:]
 }
 
 func editable(c config.Config) form {
 	profiles := make([]profileForm, 0, len(c.AI.Profiles))
 	for _, p := range c.AI.Profiles {
 		profiles = append(profiles, profileForm{ID: p.ID, Provider: p.Provider, Model: p.Model,
-			TimeoutSec: p.TimeoutSec, Disabled: !p.Enable, HasKey: p.APIKey != ""})
+			TimeoutSec: p.TimeoutSec, Disabled: !p.Enable, HasKey: p.APIKey != "", KeySuffix: keySuffix(p.APIKey)})
 	}
 	return form{Profiles: profiles, DefaultProfile: c.AI.DefaultProfile, Language: c.UI.Language,
-		Enabled: c.AI.Enable, PubMed: c.PubMed, System: c.System, Index: c.Index,
+		PubMed: c.PubMed, System: c.System, Index: c.Index,
 		LocalAPIURL: c.Zotero.LocalAPIURL, DefaultCollectionID: c.Zotero.DefaultCollectionID, WatchDirs: c.WatchDirs}
 }
 
@@ -122,8 +132,9 @@ func (p *Page) handler(host, token string, cfg *config.Manager) http.Handler {
 			p.reviewAPI(w, r, host, reviewToken(token))
 			return
 		}
-		action := r.URL.Path == "/models" || r.URL.Path == "/test" || r.URL.Path == "/open-yaml"
-		if r.URL.Path != "/config" && !action {
+		action := r.URL.Path == "/models" || r.URL.Path == "/test" || r.URL.Path == "/open-yaml" || r.URL.Path == "/open-logs"
+		logRoute := r.URL.Path == "/logs/today"
+		if r.URL.Path != "/config" && !action && !logRoute {
 			if r.Method != "GET" {
 				http.Error(w, "Method not allowed", 405)
 				return
@@ -156,6 +167,24 @@ func (p *Page) handler(host, token string, cfg *config.Manager) http.Handler {
 			http.Error(w, "Forbidden", 403)
 			return
 		}
+		if logRoute {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if p.Logs == nil {
+				http.Error(w, "Logs unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			view, err := p.Logs.Today(200)
+			if err != nil {
+				http.Error(w, "Could not read today's log", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(view)
+			return
+		}
 		if action {
 			if r.Method != "POST" {
 				http.Error(w, "Method not allowed", 405)
@@ -166,6 +195,16 @@ func (p *Page) handler(host, token string, cfg *config.Manager) http.Handler {
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusInternalServerError)
 					_ = json.NewEncoder(w).Encode(map[string]string{"error": "openYaml"})
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			if r.URL.Path == "/open-logs" {
+				if p.OpenLogs == nil || p.OpenLogs(cfg.LogsDir()) != nil {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusInternalServerError)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "openLogs"})
 					return
 				}
 				w.WriteHeader(http.StatusNoContent)
@@ -261,7 +300,7 @@ func (f form) valid(c config.Config) bool {
 		seen[path] = true
 	}
 	return config.IsLoopbackHTTPURL(f.LocalAPIURL) && f.PubMed.TimeoutSec > 0 && f.Index.RetentionDays >= 0 &&
-		f.System.StableWaitMs > 0 && f.System.StableTimeoutMs > 0 && f.System.StablePollMs > 0 && f.System.MaxQueue > 0 &&
+		f.System.StableWaitMs >= 60000 && f.System.StableTimeoutMs > f.System.StableWaitMs && f.System.StablePollMs > 0 && f.System.MaxQueue > 0 && f.System.LogRetentionDays >= 0 &&
 		(f.Language == "" || f.Language == "zh-CN" || f.Language == "en")
 }
 
@@ -270,13 +309,16 @@ func (f form) modelSettings(saved config.AI) (config.AI, error) {
 	for _, p := range saved.Profiles {
 		existing[p.ID] = p
 	}
-	ai := config.AI{Enable: f.Enabled, DefaultProfile: f.DefaultProfile, Profiles: make([]config.ModelProfile, 0, len(f.Profiles))}
+	ai := config.AI{DefaultProfile: f.DefaultProfile, Profiles: make([]config.ModelProfile, 0, len(f.Profiles))}
 	for _, draft := range f.Profiles {
 		_, key := draft.credentials(existing[draft.ID])
 		ai.Profiles = append(ai.Profiles, config.ModelProfile{ID: draft.ID, Provider: draft.Provider, APIKey: key, Model: strings.TrimSpace(draft.Model),
 			Enable: !draft.Disabled, TimeoutSec: draft.TimeoutSec})
 	}
 	if err := ai.Validate(); err != nil {
+		return config.AI{}, errInvalid
+	}
+	if len(ai.ActiveProfiles()) == 0 {
 		return config.AI{}, errInvalid
 	}
 	return ai, nil
