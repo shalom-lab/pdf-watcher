@@ -27,6 +27,7 @@ type BatchFile struct {
 	ID, Path, Name string
 	PDFPath        string // PDF upload; empty => send Text
 	Text           string
+	Title, Subject string // PDF Info fields from local extract
 }
 
 // KnownEntry is a previously verified catalogue row used as grounding context.
@@ -116,14 +117,22 @@ func (r *Resolver) ResolveBatch(files []BatchFile, known []KnownEntry) ([]BatchR
 			}
 		}
 		var hints []searchHintsFile
+		catalogOK := false
 		for _, model := range r.Models {
 			hints, lastErr = model.catalogBatch(batch, members, known)
 			if lastErr == nil {
+				catalogOK = true
 				break
 			}
 			if r.OnModelError != nil {
 				r.OnModelError(model.Model, lastErr)
 			}
+		}
+		if !catalogOK {
+			if lastErr == nil {
+				lastErr = fmt.Errorf("catalogue hints failed for group %s", groupID)
+			}
+			return nil, lastErr
 		}
 		hintByID := map[string]searchHints{}
 		for _, h := range hints {
@@ -157,8 +166,18 @@ func localAttributions(files []BatchFile) []FileAttribution {
 
 // recordFromHints turns model/path cues into a catalogue-backed or placeholder Record.
 func (r *Resolver) recordFromHints(f BatchFile, attr FileAttribution, hints searchHints) Record {
+	supplement := attr.Role == "supplement" || IsSupplement(f.Path)
 	pathIDs := ExtractIDsFromPath(f.Path)
-	ids := MergeIDs(pathIDs, hints.parentIdentifiers())
+	// Main articles may use PDF Info / opening text IDs. SI body text is reference-heavy.
+	localIDs := pathIDs
+	if !supplement {
+		localIDs = MergeIDs(ExtractIDs(f.Subject), ExtractIDs(frontMatter(f.Text)))
+		localIDs = MergeIDs(localIDs, pathIDs)
+	}
+	if !usefulTitle(hints.Title) && usefulTitle(f.Title) {
+		hints.Title = strings.TrimSpace(f.Title)
+	}
+	ids := MergeIDs(localIDs, hints.parentIdentifiers())
 	if ids != (IDs{}) {
 		hit, err := r.lookupIDs(ids)
 		if err != nil {
@@ -166,11 +185,12 @@ func (r *Resolver) recordFromHints(f BatchFile, attr FileAttribution, hints sear
 		}
 		if hit.Title != "" {
 			pathOK := pathIDs != (IDs{}) && confirmsIDs(hit, pathIDs)
+			localOK := !supplement && localIDs != pathIDs && confirmsIDs(hit, localIDs)
 			titleOK := usefulTitle(hints.Title) && (titleKey(hints.Title) == titleKey(hit.Title) ||
 				strings.Contains(titleKey(hit.Title), titleKey(hints.Title)) ||
 				strings.Contains(titleKey(hints.Title), titleKey(hit.Title)))
-			if pathOK || hints.matches(hit) || titleOK {
-				if !pathOK {
+			if pathOK || localOK || hints.matches(hit) || titleOK {
+				if !pathOK && !localOK {
 					hit.Source += "+ai-id"
 				}
 				return hit
@@ -194,6 +214,8 @@ func (r *Resolver) recordFromHints(f BatchFile, attr FileAttribution, hints sear
 		rec.DOI, rec.PMID, rec.PMCID = ids.DOI, ids.PMID, ids.PMCID
 	} else if pathIDs != (IDs{}) {
 		rec.DOI, rec.PMID, rec.PMCID = pathIDs.DOI, pathIDs.PMID, pathIDs.PMCID
+	} else if !supplement && localIDs != (IDs{}) {
+		rec.DOI, rec.PMID, rec.PMCID = localIDs.DOI, localIDs.PMID, localIDs.PMCID
 	}
 	return rec
 }

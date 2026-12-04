@@ -124,7 +124,7 @@ func newDocContext(in ResolveInput) docContext {
 func (r *Resolver) Resolve(in ResolveInput) Record {
 	f := BatchFile{
 		ID: "f1", Path: in.Path, Name: filepath.Base(in.Path),
-		PDFPath: in.PDFPath, Text: in.Text,
+		PDFPath: in.PDFPath, Text: in.Text, Title: in.Title, Subject: in.Subject,
 	}
 	if f.Text == "" && in.LayoutPage != nil {
 		f.Text = in.LayoutPage()

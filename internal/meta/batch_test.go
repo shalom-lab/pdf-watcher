@@ -125,6 +125,45 @@ func TestIdentifySoloSkipsAttributionRound(t *testing.T) {
 	}
 }
 
+func TestIdentifyCatalogFailureReturnsError(t *testing.T) {
+	ai := NewOpenAI("https://example.invalid/responses", "test", "test", 1)
+	ai.HTTP.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		return nil, io.ErrUnexpectedEOF
+	})
+	r := Resolver{Models: []*OpenAIClient{ai}}
+	_, err := r.Identify([]BatchFile{{
+		ID: "f1", Path: `C:\x\paper.pdf`, Name: "paper.pdf", Text: "Some paper text",
+	}}, nil)
+	if err == nil {
+		t.Fatal("expected catalogue failure")
+	}
+}
+
+func TestRecordFromHintsUsesSubjectDOI(t *testing.T) {
+	const title = "A precise title about a collection of observations"
+	const doi = "10.1234/subject-doi"
+	ai := NewOpenAI("https://example.invalid/responses", "test", "test", 1)
+	ai.HTTP.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		return modelResponse(`{"files":[{"id":"f1","title":"","DOI":"","firstAuthorLastName":""}]}`), nil
+	})
+	cr := NewCrossref()
+	cr.HTTP = &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+		work := `{"title":["` + title + `"],"DOI":"` + doi + `","author":[{"family":"Winter"}],"issued":{"date-parts":[[2016]]}}`
+		return reply(`{"message":` + work + `}`), nil
+	})}
+	r := Resolver{Models: []*OpenAIClient{ai}, Crossref: cr}
+	results, err := r.Identify([]BatchFile{{
+		ID: "f1", Path: `C:\x\paper.pdf`, Name: "paper.pdf",
+		Text: title + "\nA. Winter", Subject: "doi:" + doi, Title: title,
+	}}, nil)
+	if err != nil || len(results) != 1 {
+		t.Fatalf("err=%v results=%d", err, len(results))
+	}
+	if results[0].Record.DOI != doi || !strings.HasPrefix(results[0].Record.Source, "crossref") {
+		t.Fatalf("%+v", results[0].Record)
+	}
+}
+
 func TestCompleteJSONStripsFence(t *testing.T) {
 	ai := NewOpenAI("https://example.invalid/responses", "test", "m", 1)
 	ai.HTTP.Transport = roundTrip(func(*http.Request) (*http.Response, error) {

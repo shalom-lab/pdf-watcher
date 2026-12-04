@@ -142,7 +142,7 @@ func (p *Pipeline) identifyBatch(items []prepared) error {
 		byPath[item.Path] = item
 		f := meta.BatchFile{
 			ID: meta.BaseNameID(i, item.Path), Path: item.Path, Name: filepath.Base(item.Path),
-			Text: item.Text,
+			Text: item.Text, Title: item.Title, Subject: item.Subject,
 		}
 		if strings.EqualFold(filepath.Ext(item.Path), ".pdf") {
 			f.PDFPath = item.Path
