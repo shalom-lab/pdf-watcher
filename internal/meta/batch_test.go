@@ -88,6 +88,43 @@ func TestNormalizeAttributionsFillsGaps(t *testing.T) {
 	}
 }
 
+func TestIdentifySoloSkipsAttributionRound(t *testing.T) {
+	const title = "A precise title about a collection of observations"
+	const doi = "10.1234/verified"
+	ai := NewOpenAI("https://example.invalid/responses", "test", "test", 1)
+	round := 0
+	ai.HTTP.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		round++
+		var body struct{ Instructions string }
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		if body.Instructions == batchAttrPrompt {
+			t.Fatal("solo Identify must not call attribution")
+		}
+		if body.Instructions != batchCatalogPrompt {
+			t.Fatalf("unexpected prompt: %s", body.Instructions)
+		}
+		hints, _ := json.Marshal(map[string]any{"files": []map[string]string{
+			{"id": "f1", "title": title, "DOI": doi, "firstAuthorLastName": "Winter"},
+		}})
+		return modelResponse(string(hints)), nil
+	})
+	cr := NewCrossref()
+	cr.HTTP = &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+		work := `{"title":["` + title + `"],"DOI":"` + doi + `","author":[{"family":"Winter"}],"issued":{"date-parts":[[2016]]}}`
+		return reply(`{"message":` + work + `}`), nil
+	})}
+	r := Resolver{Models: []*OpenAIClient{ai}, Crossref: cr}
+	results, err := r.Identify([]BatchFile{{
+		ID: "f1", Path: `C:\x\paper.pdf`, Name: "paper.pdf", Text: title + "\nA. Winter",
+	}}, nil)
+	if err != nil || len(results) != 1 || round != 1 {
+		t.Fatalf("results=%d round=%d err=%v", len(results), round, err)
+	}
+	if results[0].Role != "main" || results[0].Record.DOI != doi {
+		t.Fatalf("%+v", results[0])
+	}
+}
+
 func TestCompleteJSONStripsFence(t *testing.T) {
 	ai := NewOpenAI("https://example.invalid/responses", "test", "m", 1)
 	ai.HTTP.Transport = roundTrip(func(*http.Request) (*http.Response, error) {

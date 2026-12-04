@@ -29,6 +29,9 @@ jobs:
       - name: Run tests
         run: go test -count=1 ./...
 
+      - name: Embed Windows app icon
+        run: go run github.com/tc-hib/go-winres@latest make --arch amd64 --in winres/winres.json
+
       - name: Build tray executable
         run: go build -trimpath -ldflags="-H=windowsgui -s -w" -o pdf-watcher.exe .
 

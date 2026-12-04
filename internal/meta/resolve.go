@@ -2,6 +2,7 @@ package meta
 
 import (
 	"errors"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode"
@@ -119,67 +120,27 @@ func newDocContext(in ResolveInput) docContext {
 	}
 }
 
-// Resolve picks the main-article or supplement identification path.
+// Resolve identifies one document through the same Identify pipeline used for batches.
 func (r *Resolver) Resolve(in ResolveInput) Record {
-	if IsSupplement(in.Path) {
-		return r.ResolveSupplement(in)
+	f := BatchFile{
+		ID: "f1", Path: in.Path, Name: filepath.Base(in.Path),
+		PDFPath: in.PDFPath, Text: in.Text,
 	}
-	return r.ResolveFull(in)
+	if f.Text == "" && in.LayoutPage != nil {
+		f.Text = in.LayoutPage()
+	}
+	results, err := r.Identify([]BatchFile{f}, nil)
+	if err != nil {
+		return reviewRecord(in.Path, WarnAIFailedPrefix+" "+err.Error())
+	}
+	if len(results) == 0 {
+		return reviewRecord(in.Path, NoMatch)
+	}
+	return results[0].Record
 }
 
-// ResolveSupplement identifies the parent paper for supporting files.
-// Empty model hints are not a failure: filename family matching can still attach later.
-func (r *Resolver) ResolveSupplement(in ResolveInput) Record {
-	doc := newDocContext(in)
-	hints, _, aiErr := r.modelParentHints(in, doc.front)
-	if aiErr != nil {
-		return reviewRecord(in.Path, WarnAIFailedPrefix+" "+aiErr.Error())
-	}
-
-	pathIDs := ExtractIDsFromPath(in.Path)
-	// Prefer path + model parent IDs. Body text of SI is full of reference DOIs.
-	ids := MergeIDs(pathIDs, hints.parentIdentifiers())
-	if ids != (IDs{}) {
-		hit, err := r.lookupIDs(ids)
-		if err != nil {
-			return reviewRecord(in.Path, err.Error())
-		}
-		if hit.Title != "" {
-			pathOK := pathIDs != (IDs{}) && confirmsIDs(hit, pathIDs)
-			titleOK := usefulTitle(hints.Title) && (titleKey(hints.Title) == titleKey(hit.Title) ||
-				strings.Contains(titleKey(hit.Title), titleKey(hints.Title)) ||
-				strings.Contains(titleKey(hints.Title), titleKey(hit.Title)))
-			if pathOK || hints.matches(hit) || titleOK {
-				if !pathOK {
-					hit.Source += "+ai-id"
-				}
-				return hit
-			}
-		}
-	}
-	if usefulTitle(hints.Title) && hints.FirstAuthorLastName != "" {
-		hit, err := r.lookupTitle(hints.Title)
-		if err != nil {
-			return reviewRecord(in.Path, err.Error())
-		}
-		if hints.matches(hit) && confirmsIDs(hit, ids) {
-			return hit
-		}
-	}
-
-	rec := reviewRecord(in.Path, NoMatch)
-	// Keep parent cues on the placeholder so index matching can still find an ingested paper.
-	if usefulTitle(hints.Title) {
-		rec.Title = hints.Title
-	}
-	if ids := hints.parentIdentifiers(); ids != (IDs{}) {
-		rec.DOI, rec.PMID, rec.PMCID = ids.DOI, ids.PMID, ids.PMCID
-	} else if pathIDs := ExtractIDsFromPath(in.Path); pathIDs != (IDs{}) {
-		rec.DOI, rec.PMID, rec.PMCID = pathIDs.DOI, pathIDs.PMID, pathIDs.PMCID
-	}
-	return rec
-}
-
+// ResolveFull is the legacy single-document corroboration path kept for recognition tests.
+// Production recognition goes through Identify (via Resolve or pipeline identifyBatch).
 func (r *Resolver) ResolveFull(in ResolveInput) Record {
 	doc := newDocContext(in)
 	hints, hasPage, aiErr := r.modelHints(in, doc.front)
@@ -317,51 +278,25 @@ func (r *Resolver) corroborateByTitleHints(doc *docContext, hints searchHints, m
 // Try each configured model once. A valid reply ends failover. Conflicting
 // catalogue evidence is handled by the resolver, never by polling more models.
 func (r *Resolver) modelHints(in ResolveInput, front string) (searchHints, bool, error) {
-	return r.runModels(in, front, false)
-}
-
-func (r *Resolver) modelParentHints(in ResolveInput, front string) (searchHints, bool, error) {
-	return r.runModels(in, front, true)
-}
-
-func (r *Resolver) runModels(in ResolveInput, front string, parent bool) (searchHints, bool, error) {
 	if len(r.Models) == 0 {
 		return searchHints{}, false, errors.New("configure an AI model and API key")
 	}
 	if in.PDFPath == "" && front == "" {
-		if parent {
-			// Filename-only supplements can still attach via FileFamilyKey.
-			return searchHints{}, false, nil
-		}
 		return searchHints{}, false, errors.New("no text available for AI identification")
 	}
 	var lastErr error
 	for _, model := range r.Models {
-		var hints searchHints
-		var err error
-		if in.PDFPath != "" || front != "" {
-			if parent {
-				hints, err = model.searchParentHints(front, in.PDFPath)
-			} else {
-				hints, err = model.searchHints(front, in.PDFPath)
+		hints, err := model.searchHints(front, in.PDFPath)
+		if err == nil {
+			if hints.Title != "" || hints.IDs != (IDs{}) {
+				return hints, in.PDFPath != "", nil
 			}
-			if err == nil {
-				if hints.Title != "" || hints.IDs != (IDs{}) {
-					return hints, in.PDFPath != "", nil
-				}
-				// Empty JSON is a valid "no cues" answer; stop failover for supplements.
-				if parent {
-					return searchHints{}, in.PDFPath != "", nil
-				}
-				lastErr = nil
-				continue
-			}
+			lastErr = nil
+			continue
 		}
-		if err != nil {
-			lastErr = err
-			if r.OnModelError != nil {
-				r.OnModelError(model.Model, err)
-			}
+		lastErr = err
+		if r.OnModelError != nil {
+			r.OnModelError(model.Model, err)
 		}
 	}
 	return searchHints{}, false, lastErr

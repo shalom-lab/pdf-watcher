@@ -12,3 +12,4 @@ zotero-collections.csv
 logo-grid.png
 __pycache__/
 *.pyc
+_iconcheck/

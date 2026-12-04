@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"pdf-watcher/internal/extract"
 	"pdf-watcher/internal/index"
 	"pdf-watcher/internal/meta"
 	"pdf-watcher/internal/responses"
@@ -34,7 +33,7 @@ type batchBucket struct {
 }
 
 // batchOffer queues a prepared file into a per-folder quiet window, then runs
-// full-PDF Round A attribution + Round B catalogue hints for the whole batch.
+// the unified Identify pipeline (solo = batch of one).
 func (p *Pipeline) batchOffer(item prepared) {
 	key := item.WatchDir
 	if key == "" {
@@ -108,14 +107,13 @@ func (p *Pipeline) runBatch(key string, items []prepared) {
 		}
 	}()
 	p.Log.Infof("-", "batch", "flush watch=%s n=%d", key, len(items))
-	if len(items) == 1 {
-		p.identifyOne(items[0])
-		return
-	}
 	if err := p.identifyBatch(items); err != nil {
-		p.Log.Warn("-", "batch", err.Error()+"; falling back to single-file identify")
+		p.Log.Warn("-", "batch", err.Error()+"; retrying each file via Identify")
 		for _, item := range items {
-			p.identifyOne(item)
+			if err := p.identifyBatch([]prepared{item}); err != nil {
+				p.Log.Error(item.Path, "batch", err.Error())
+				p.hold(item.Job, holdRetry, time.Now().Add(aiRetryDelay))
+			}
 		}
 	}
 }
@@ -162,7 +160,7 @@ func (p *Pipeline) identifyBatch(items []prepared) error {
 		client.PDFPages = cfg.System.PDFUploadPages
 		resolver.Models = append(resolver.Models, client)
 	}
-	results, err := resolver.ResolveBatch(files, known)
+	results, err := resolver.Identify(files, known)
 	if err != nil {
 		return err
 	}
@@ -202,60 +200,11 @@ func (p *Pipeline) identifyBatch(items []prepared) error {
 		}
 	}
 	for _, item := range items {
-		if !seen[item.Path] {
-			p.identifyOne(item)
+		if seen[item.Path] {
+			continue
 		}
+		p.Log.Warn(item.Path, "batch", "missing from Identify results; retry later")
+		p.hold(item.Job, holdRetry, time.Now().Add(aiRetryDelay))
 	}
 	return nil
-}
-
-func (p *Pipeline) identifyOne(item prepared) {
-	cfg := p.getCfg()
-	path := item.Path
-	in := meta.ResolveInput{Path: path, Text: item.Text, Title: item.Title, Subject: item.Subject}
-	if strings.EqualFold(filepath.Ext(path), ".pdf") {
-		in.PDFPath = path
-		in.LayoutPage = func() string {
-			page, err := extract.LayoutPage(path)
-			if err != nil {
-				p.Log.Info(path, "layout", err.Error())
-				return ""
-			}
-			p.Log.Infof(path, "layout", "pdftotext first page chars=%d", len([]rune(page)))
-			return page
-		}
-	}
-	resolver := meta.Resolver{
-		Crossref: meta.NewCrossref(), PubMed: meta.NewPubMed(cfg.PubMed.Tool, cfg.PubMed.Email, cfg.PubMed.TimeoutSec),
-		OnModelError: func(model string, err error) { p.Log.Warn(path, "ai", fmt.Sprintf("model %q: %v", model, err)) },
-	}
-	for _, profile := range cfg.AI.ActiveProfiles() {
-		client := meta.NewOpenAI(responses.ProviderEndpoint(profile.Provider), profile.APIKey, profile.Model, profile.TimeoutSec)
-		client.PDFPages = cfg.System.PDFUploadPages
-		resolver.Models = append(resolver.Models, client)
-	}
-	rec := resolver.Resolve(in)
-	if meta.IsAIFailure(rec) {
-		if !meta.IsSupplement(path) {
-			p.Log.Warn(path, "ai", rec.Warn+"; retrying later")
-			p.hold(item.Job, holdRetry, time.Now().Add(aiRetryDelay))
-			return
-		}
-		p.Log.Warn(path, "ai", rec.Warn+"; continuing as supplement")
-		rec = meta.ReviewPlaceholder(path, meta.NoMatch)
-	}
-	r := index.Review{
-		ServerID: item.ServerID, FileHash: item.Hash, Path: item.Path,
-		WatchDir: item.WatchDir, CollectionID: item.CollectionID, Record: rec,
-	}
-	if meta.IsSupplement(path) {
-		r.LookupFamily = meta.FileFamilyKey(path)
-	}
-	if rec.Warn != "" {
-		p.Log.Warn(path, "meta", rec.Warn)
-	}
-	p.Log.Infof(path, "meta", "source=%s title=%q doi=%s", rec.Source, rec.Title, rec.DOI)
-	if err := p.stageReview(r, cfg.System.AutoVerified); err != nil {
-		p.Log.Error(path, "review", err.Error())
-	}
 }

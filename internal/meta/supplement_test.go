@@ -1,6 +1,7 @@
 package meta
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -48,36 +49,40 @@ func TestFileFamilyKeyMOESM(t *testing.T) {
 	}
 }
 
-func TestResolveSupplementEmptyAIStillAttachesByHints(t *testing.T) {
+func TestResolveSoloSupplementUsesIdentifyCatalog(t *testing.T) {
 	ai := NewOpenAI("https://model.invalid", "test", "test", 1)
-	ai.HTTP = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+	calls := 0
+	ai.HTTP = &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+		calls++
+		var body struct{ Instructions string }
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		if body.Instructions != batchCatalogPrompt {
+			t.Fatalf("solo supplement should use catalog prompt, got %q", body.Instructions)
+		}
 		return modelResponse(`{}`), nil
 	})}
 	r := Resolver{Models: []*OpenAIClient{ai}}
 	rec := r.Resolve(ResolveInput{Path: `paper-mmc1.pdf`, Text: "Figure S1. Extra plot\nReferences\n10.9999/other"})
+	if calls != 1 {
+		t.Fatalf("expected one catalog round, got %d", calls)
+	}
 	if IsAIFailure(rec) {
-		t.Fatalf("empty supplement hints should not be AI failure: %+v", rec)
+		t.Fatalf("empty catalog hints should not be AI failure: %+v", rec)
 	}
 	if rec.Source != "unverified" || rec.Warn != NoMatch {
 		t.Fatalf("%+v", rec)
 	}
 }
 
-func TestResolveSupplementFindsParentByModelDOIAndTitle(t *testing.T) {
+func TestResolveSoloSupplementFindsParentByModelDOIAndTitle(t *testing.T) {
 	const title = "A precise title about a collection of observations"
 	const doi = "10.1234/verified"
 	ai := NewOpenAI("https://model.invalid", "test", "test", 1)
 	ai.HTTP = &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
-		body := ""
-		if req.Body != nil {
-			b := make([]byte, 4096)
-			n, _ := req.Body.Read(b)
-			body = string(b[:n])
-		}
-		if !strings.Contains(body, "补充材料") && !strings.Contains(body, openaiSupplementPrompt) {
-			t.Fatalf("expected supplement prompt, body=%s", body)
-		}
-		return modelResponse(`{"title":"` + title + `","DOI":"` + doi + `","firstAuthorLastName":"Winter"}`), nil
+		hints, _ := json.Marshal(map[string]any{"files": []map[string]string{
+			{"id": "f1", "title": title, "DOI": doi, "firstAuthorLastName": "Winter"},
+		}})
+		return modelResponse(string(hints)), nil
 	})}
 	cr := NewCrossref()
 	cr.HTTP = &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
@@ -97,10 +102,10 @@ func TestResolveSupplementFindsParentByModelDOIAndTitle(t *testing.T) {
 	}
 }
 
-func TestResolveSupplementIgnoresReferenceDOIInBody(t *testing.T) {
+func TestResolveSoloSupplementIgnoresReferenceDOIInBody(t *testing.T) {
 	ai := NewOpenAI("https://model.invalid", "test", "test", 1)
 	ai.HTTP = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
-		return modelResponse(`{"title":"","DOI":"","firstAuthorLastName":""}`), nil
+		return modelResponse(`{"files":[{"id":"f1","title":"","DOI":"","firstAuthorLastName":""}]}`), nil
 	})}
 	cr := NewCrossref()
 	cr.HTTP = &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
@@ -114,5 +119,19 @@ func TestResolveSupplementIgnoresReferenceDOIInBody(t *testing.T) {
 	})
 	if rec.DOI != "" || rec.Source != "unverified" {
 		t.Fatalf("reference DOI leaked into supplement record: %+v", rec)
+	}
+}
+
+func TestNormalizeForcesFilenameSupplement(t *testing.T) {
+	files := []BatchFile{{ID: "f1", Path: "paper-mmc1.pdf"}, {ID: "f2", Path: "paper.pdf"}}
+	got := normalizeAttributions(files, []FileAttribution{
+		{ID: "f1", Role: "main", Group: "g1"},
+		{ID: "f2", Role: "main", Group: "g1"},
+	})
+	if got[0].Role != "supplement" {
+		t.Fatalf("filename mmc must force supplement, got %+v", got[0])
+	}
+	if got[1].Role != "main" {
+		t.Fatalf("main article role=%q", got[1].Role)
 	}
 }

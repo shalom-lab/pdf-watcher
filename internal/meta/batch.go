@@ -59,8 +59,14 @@ type searchHintsFile struct {
 	searchHints
 }
 
-// ResolveBatch uploads the whole batch, runs attribution then per-group catalogue hints,
-// and corroborates identifiers with Crossref/PubMed. Solo callers should keep using Resolve.
+// Identify is the single recognition entry: Round A attribution, Round B catalogue hints,
+// then Crossref/PubMed corroboration. A one-file batch skips the AI attribution round and
+// uses local filename roles so solo and multi-file paths share the same verify core.
+func (r *Resolver) Identify(files []BatchFile, known []KnownEntry) ([]BatchResult, error) {
+	return r.ResolveBatch(files, known)
+}
+
+// ResolveBatch is Identify. Prefer Identify at new call sites.
 func (r *Resolver) ResolveBatch(files []BatchFile, known []KnownEntry) ([]BatchResult, error) {
 	if len(files) == 0 {
 		return nil, nil
@@ -75,17 +81,21 @@ func (r *Resolver) ResolveBatch(files []BatchFile, known []KnownEntry) ([]BatchR
 
 	var attrs []FileAttribution
 	var lastErr error
-	for _, model := range r.Models {
-		attrs, lastErr = model.attributeBatch(files, known)
-		if lastErr == nil && len(attrs) > 0 {
-			break
+	if len(files) == 1 {
+		attrs = localAttributions(files)
+	} else {
+		for _, model := range r.Models {
+			attrs, lastErr = model.attributeBatch(files, known)
+			if lastErr == nil && len(attrs) > 0 {
+				break
+			}
+			if lastErr != nil && r.OnModelError != nil {
+				r.OnModelError(model.Model, lastErr)
+			}
 		}
-		if lastErr != nil && r.OnModelError != nil {
-			r.OnModelError(model.Model, lastErr)
+		if lastErr != nil && len(attrs) == 0 {
+			return nil, lastErr
 		}
-	}
-	if lastErr != nil && len(attrs) == 0 {
-		return nil, lastErr
 	}
 	attrs = normalizeAttributions(files, attrs)
 
@@ -121,7 +131,7 @@ func (r *Resolver) ResolveBatch(files []BatchFile, known []KnownEntry) ([]BatchR
 		}
 		for _, a := range members {
 			f := byID[a.ID]
-			rec := r.recordFromBatchHints(f, a, hintByID[a.ID])
+			rec := r.recordFromHints(f, a, hintByID[a.ID])
 			out = append(out, BatchResult{
 				Path: f.Path, Role: a.Role, Group: a.Group,
 				Supplement: a.Role == "supplement" || IsSupplement(f.Path),
@@ -133,16 +143,22 @@ func (r *Resolver) ResolveBatch(files []BatchFile, known []KnownEntry) ([]BatchR
 	return out, nil
 }
 
-func (r *Resolver) recordFromBatchHints(f BatchFile, attr FileAttribution, hints searchHints) Record {
-	supplement := attr.Role == "supplement" || IsSupplement(f.Path)
-	pathIDs := ExtractIDsFromPath(f.Path)
-	var ids IDs
-	if supplement {
-		ids = MergeIDs(pathIDs, hints.parentIdentifiers())
-	} else {
-		ids = MergeIDs(pathIDs, hints.parentIdentifiers())
-		// Main articles still prefer path + model IDs; body extract is done by the model on the PDF.
+func localAttributions(files []BatchFile) []FileAttribution {
+	out := make([]FileAttribution, 0, len(files))
+	for _, f := range files {
+		role := "main"
+		if IsSupplement(f.Path) {
+			role = "supplement"
+		}
+		out = append(out, FileAttribution{ID: f.ID, Role: role, Group: "g-" + f.ID, Confidence: "high"})
 	}
+	return out
+}
+
+// recordFromHints turns model/path cues into a catalogue-backed or placeholder Record.
+func (r *Resolver) recordFromHints(f BatchFile, attr FileAttribution, hints searchHints) Record {
+	pathIDs := ExtractIDsFromPath(f.Path)
+	ids := MergeIDs(pathIDs, hints.parentIdentifiers())
 	if ids != (IDs{}) {
 		hit, err := r.lookupIDs(ids)
 		if err != nil {
@@ -201,18 +217,18 @@ func normalizeAttributions(files []BatchFile, attrs []FileAttribution) []FileAtt
 	for _, f := range files {
 		a, ok := byID[f.ID]
 		if !ok {
-			role := "unknown"
-			if IsSupplement(f.Path) {
-				role = "supplement"
-			}
-			a = FileAttribution{ID: f.ID, Role: role, Group: "g-" + f.ID, Confidence: "low"}
+			a = FileAttribution{ID: f.ID, Role: "unknown", Group: "g-" + f.ID, Confidence: "low"}
 		}
-		if a.Role == "unknown" && IsSupplement(f.Path) {
+		// Filename rules win over the model: mmc/SI/附件 must stay supplements.
+		if IsSupplement(f.Path) {
 			a.Role = "supplement"
-		}
-		if a.Role == "unknown" && !IsSupplement(f.Path) {
+		} else if a.Role == "unknown" || a.Role == "" {
 			a.Role = "main"
 		}
+		if a.Group == "" {
+			a.Group = "g-" + a.ID
+		}
+		a.ID = f.ID
 		out = append(out, a)
 	}
 	return out

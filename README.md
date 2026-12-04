@@ -67,10 +67,11 @@ Zotero 暂时不可用时，新文件先留在内存队列，连接恢复后继�
 
 ```powershell
 go test ./...
+go run github.com/tc-hib/go-winres@latest make --arch amd64 --in winres/winres.json
 go build -ldflags="-H=windowsgui -s -w" -o pdf-watcher.exe .
 ```
 
-发布物为单个 Windows exe，内嵌托盘图标、网页设置和中英文指南。
+发布物为单个 Windows exe。托盘图标来自 `assets/icon.ico`；资源编译会把同一套小眼睛打进 exe，供资源管理器显示。网页设置和中英文指南一并内嵌。
 
 GitHub Actions 在提交到 `master` 或向该分支发起拉取请求时运行 Windows 测试和构建。推送形如 `v1.2.3` 的版本标签后，同一流程会把通过测试的 `pdf-watcher.exe` 发布到对应的 GitHub Release。
 
