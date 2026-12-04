@@ -184,8 +184,9 @@ func (p *Pipeline) identifyBatch(items []prepared) error {
 		r := index.Review{
 			ServerID: item.ServerID, FileHash: item.Hash, Path: item.Path,
 			WatchDir: item.WatchDir, CollectionID: item.CollectionID, Record: rec,
+			Supplement: result.Supplement || meta.IsSupplement(result.Path),
 		}
-		if result.Supplement || meta.IsSupplement(result.Path) {
+		if r.Supplement {
 			r.LookupFamily = result.LookupFamily
 			if r.LookupFamily == "" {
 				r.LookupFamily = meta.FileFamilyKey(result.Path)

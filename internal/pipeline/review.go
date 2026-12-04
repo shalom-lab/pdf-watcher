@@ -95,7 +95,8 @@ func (p *Pipeline) stageReview(r index.Review, auto bool) error {
 	if err != nil || found != nil {
 		return err
 	}
-	r.Supplement = meta.IsSupplement(r.Path)
+	// Keep AI/batch role; filename patterns still force SI when the caller left it unset.
+	r.Supplement = r.Supplement || meta.IsSupplement(r.Path)
 	p.previewCollection(&r)
 	client, targetErr := p.Zotero.ForServer(r.ServerID)
 	if targetErr == nil {
