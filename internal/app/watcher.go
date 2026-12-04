@@ -90,7 +90,6 @@ func (h *WatcherHub) loop(w *fsnotify.Watcher) {
 				Path:         path,
 				WatchDir:     watchAbs,
 				CollectionID: dirCfg.CollectionID,
-				IgnoreNames:  dirCfg.IgnoreNames,
 			})
 		case err, ok := <-w.Errors:
 			if !ok {

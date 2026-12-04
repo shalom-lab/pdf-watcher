@@ -186,8 +186,12 @@ func TestModelProfilesKeepCredentialsAndOrderAfterReload(t *testing.T) {
 	}
 	f = editable(cfg.Get())
 	f.Profiles[0].Disabled = true
-	if _, err := f.modelSettings(cfg.Get().AI); err == nil {
-		t.Fatal("accepted settings with no enabled AI profile")
+	ai, err := f.modelSettings(cfg.Get().AI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ai.ActiveProfiles()) != 0 {
+		t.Fatal("expected zero active profiles while disabled configs remain saved")
 	}
 }
 

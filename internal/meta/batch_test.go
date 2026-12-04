@@ -1,0 +1,101 @@
+package meta
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+func TestResolveBatchAttributionThenCatalog(t *testing.T) {
+	const title = "A precise title about a collection of observations"
+	const doi = "10.1234/verified"
+	ai := NewOpenAI("https://example.invalid/responses", "test", "test", 1)
+	round := 0
+	ai.HTTP.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		if req.Method == "DELETE" {
+			return reply("{}"), nil
+		}
+		if strings.HasSuffix(req.URL.Path, "/files") {
+			return reply(`{"id":"file-batch"}`), nil
+		}
+		var body struct {
+			Instructions string
+			Input        []struct {
+				Content []map[string]string
+			}
+		}
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		round++
+		switch round {
+		case 1:
+			if body.Instructions != batchAttrPrompt {
+				t.Fatalf("round1 prompt")
+			}
+			if len(body.Input) != 1 || len(body.Input[0].Content) < 3 {
+				t.Fatalf("expected multi-file content: %+v", body.Input)
+			}
+			return modelResponse(`{"files":[{"id":"f1","role":"main","group":"g1","confidence":"high"},{"id":"f2","role":"supplement","group":"g1","confidence":"high","parentId":"f1"}]}`), nil
+		case 2:
+			if body.Instructions != batchCatalogPrompt {
+				t.Fatalf("round2 prompt")
+			}
+			hints, _ := json.Marshal(map[string]any{"files": []map[string]string{
+				{"id": "f1", "title": title, "DOI": doi, "firstAuthorLastName": "Winter"},
+				{"id": "f2", "title": title, "DOI": doi, "firstAuthorLastName": "Winter"},
+			}})
+			return modelResponse(string(hints)), nil
+		default:
+			t.Fatalf("extra model call %d", round)
+			return nil, nil
+		}
+	})
+	cr := NewCrossref()
+	cr.HTTP = &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+		work := `{"title":["` + title + `"],"DOI":"` + doi + `","author":[{"family":"Winter"}],"issued":{"date-parts":[[2016]]}}`
+		if req.URL.Path == "/works" {
+			return reply(`{"message":{"items":[` + work + `]}}`), nil
+		}
+		return reply(`{"message":` + work + `}`), nil
+	})}
+	r := Resolver{Models: []*OpenAIClient{ai}, Crossref: cr}
+	results, err := r.ResolveBatch([]BatchFile{
+		{ID: "f1", Path: `C:\x\paper.pdf`, Name: "paper.pdf", Text: title + "\nA. Winter"},
+		{ID: "f2", Path: `C:\x\paper-mmc1.pdf`, Name: "paper-mmc1.pdf", Text: "Supplementary Figure 1"},
+	}, []KnownEntry{{Title: title, DOI: doi, FileName: "old.pdf"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 2 || round != 2 {
+		t.Fatalf("results=%d round=%d", len(results), round)
+	}
+	if results[0].Role != "main" || results[0].Record.DOI != doi {
+		t.Fatalf("main %+v", results[0])
+	}
+	if !results[1].Supplement || results[1].Record.DOI != doi {
+		t.Fatalf("supplement %+v", results[1])
+	}
+}
+
+func TestNormalizeAttributionsFillsGaps(t *testing.T) {
+	files := []BatchFile{{ID: "f1", Path: "a.pdf"}, {ID: "f2", Path: "a-mmc1.pdf"}}
+	got := normalizeAttributions(files, nil)
+	if len(got) != 2 || got[1].Role != "supplement" {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestCompleteJSONStripsFence(t *testing.T) {
+	ai := NewOpenAI("https://example.invalid/responses", "test", "m", 1)
+	ai.HTTP.Transport = roundTrip(func(*http.Request) (*http.Response, error) {
+		return modelResponse("```json\n{\"title\":\"T\"}\n```"), nil
+	})
+	raw, err := ai.completeJSON("x", "hello")
+	if err != nil || raw != `{"title":"T"}` {
+		b, _ := io.ReadAll(strings.NewReader(raw))
+		t.Fatalf("%q %v %s", raw, err, b)
+	}
+}

@@ -63,3 +63,30 @@ func TestInsertAndFind(t *testing.T) {
 		t.Fatalf("accepted ambiguous parent: %+v %v", got, err)
 	}
 }
+
+func TestFindVerifiedParentStemFamily(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(filepath.Join(dir, "stem.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	title := "the roles of pre-season immunity, age, viral shedding, and community exposures"
+	stem := "stem:the roles of pre-season immunity"
+	r := Record{
+		ServerID: "s1", FileHash: "main", Path: `C:\x\The roles of pre-season immunity.pdf`,
+		DOI: "10.1/x", TitleNorm: title, FamilyKey: stem,
+		ItemKey: "ITEM1", AttachmentKey: "ATT1", Source: "crossref",
+	}
+	if err := s.Insert(r); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.FindVerifiedParent("s1", Record{FamilyKey: stem})
+	if err != nil || got == nil || got.ItemKey != "ITEM1" {
+		t.Fatalf("stem family should match ingested parent: %+v %v", got, err)
+	}
+	got, err = s.FindVerifiedParent("s1", Record{FamilyKey: "stem:unrelated short name here"})
+	if err != nil || got != nil {
+		t.Fatalf("unrelated stem should not match: %+v %v", got, err)
+	}
+}

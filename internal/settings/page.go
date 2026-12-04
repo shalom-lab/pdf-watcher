@@ -300,7 +300,8 @@ func (f form) valid(c config.Config) bool {
 		seen[path] = true
 	}
 	return config.IsLoopbackHTTPURL(f.LocalAPIURL) && f.PubMed.TimeoutSec > 0 && f.Index.RetentionDays >= 0 &&
-		f.System.StableWaitMs >= 60000 && f.System.StableTimeoutMs > f.System.StableWaitMs && f.System.StablePollMs > 0 && f.System.MaxQueue > 0 && f.System.LogRetentionDays >= 0 &&
+		f.System.StableWaitMs >= config.MinStableWaitMs && f.System.StableTimeoutMs > f.System.StableWaitMs && f.System.StablePollMs > 0 && f.System.MaxQueue > 0 && f.System.LogRetentionDays >= 0 &&
+		f.System.PDFUploadPages >= 0 && f.System.PDFUploadPages <= 50 &&
 		(f.Language == "" || f.Language == "zh-CN" || f.Language == "en")
 }
 
@@ -318,9 +319,7 @@ func (f form) modelSettings(saved config.AI) (config.AI, error) {
 	if err := ai.Validate(); err != nil {
 		return config.AI{}, errInvalid
 	}
-	if len(ai.ActiveProfiles()) == 0 {
-		return config.AI{}, errInvalid
-	}
+	// Zero active profiles is allowed: watched files stay held until a key is configured.
 	return ai, nil
 }
 

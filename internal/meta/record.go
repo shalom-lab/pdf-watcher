@@ -23,5 +23,10 @@ type Record struct {
 
 // A review placeholder preserves the attachment when no catalogue record is verified.
 func reviewRecord(path, reason string) Record {
+	return ReviewPlaceholder(path, reason)
+}
+
+// ReviewPlaceholder is the unverified attachment/paper shell shown in the review queue.
+func ReviewPlaceholder(path, reason string) Record {
 	return Record{Title: "[待核验] " + filepath.Base(path), Source: "unverified", Warn: reason}
 }

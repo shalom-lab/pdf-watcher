@@ -13,9 +13,10 @@ var (
 	// Trailing noise: 副本/附件/SI/mmc/copy/(1)/final/marked...
 	filenameNoiseRe = regexp.MustCompile(`(?i)(\s*[-–_.]?\s*)(` +
 		`副本|拷贝|附件|附录|补充材料|补充|图S?\d*|表S?\d*|` +
-		`supplement(ary)?(\s*(information|material|data|file|figs?|tables?))?|` +
-		`supporting\s*(information|material|info)|` +
-		`online\s*resource|additional\s*file|` +
+		`supplement(?:ary)?([\s_-]*(information|material|data|file|figs?|tables?))?|` +
+		`supporting[\s_-]*(information|material|info)|` +
+		`online[\s_-]*resources?|additional[\s_-]*files?|data[\s_-]*sheets?|` +
+		`moesm\d+(?:_esm)?|` +
 		`esm\d*|mmc\d*|si|s\d+|` +
 		`appendix|annex|` +
 		`copy(\s*\(\d+\))?|` +
@@ -25,7 +26,7 @@ var (
 		`)\s*$`)
 	// Mid-name SI tokens: ...-mmc1-..., _SI_, -Suppl-
 	// Only numbered mid tokens (…-mmc1-…); bare "supplement" is handled as trailing noise.
-	filenameMidNoiseRe = regexp.MustCompile(`(?i)[-_.]+(mmc\d+|si\d+|suppl\d+|supplement\d+|esm\d+|appendix\d+|附件\d+|附录\d+)[-_.]*`)
+	filenameMidNoiseRe = regexp.MustCompile(`(?i)[-_.]+(mmc\d+|si\d+|suppl\d+|supplement\d+|esm\d+|moesm\d+(?:_esm)?|appendix\d+|附件\d+|附录\d+|supporting[\s_.-]*info(?:rmation)?|supplementary[\s_.-]*(?:info(?:rmation)?|materials?)?)[-_.]*`)
 	multiSpaceRe       = regexp.MustCompile(`\s+`)
 	elsevierPIIRe      = regexp.MustCompile(`(?i)(?:^|[^A-Z0-9])(S\d{10,})(?:[^A-Z0-9]|$)`)
 )

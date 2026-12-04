@@ -85,15 +85,22 @@ func destinationChanged(before, after *index.CollectionDestination) bool {
 // Existing reviews already in SQLite get the same preview as newly recognized files.
 func (p *Pipeline) PendingReviews() ([]index.Review, error) {
 	p.reviewMu.Lock()
-	defer p.reviewMu.Unlock()
 	rows, err := p.Index.Reviews()
+	p.reviewMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	cfg := p.getCfg()
 	paths := make(map[[2]string]string)
+	type update struct {
+		id, revision string
+		dest         index.CollectionDestination
+		bump         bool
+	}
+	var updates []update
 	for i := range rows {
 		r := &rows[i]
 		before := r.Destination
@@ -101,11 +108,38 @@ func (p *Pipeline) PendingReviews() ([]index.Review, error) {
 		if before != nil && *before == *r.Destination {
 			continue
 		}
+		upd := update{id: r.ID, revision: r.Revision, dest: *r.Destination}
 		if destinationChanged(before, r.Destination) {
+			upd.bump = true
 			r.Revision = rand.Text()
+			upd.revision = r.Revision
 		}
-		if err = p.Index.UpdateReview(*r); err != nil {
+		updates = append(updates, upd)
+	}
+	if len(updates) == 0 {
+		return rows, nil
+	}
+
+	p.reviewMu.Lock()
+	defer p.reviewMu.Unlock()
+	for _, upd := range updates {
+		current, err := p.Index.Review(upd.id)
+		if err != nil || current.Started {
+			continue
+		}
+		before := current.Destination
+		current.Destination = &upd.dest
+		if upd.bump && destinationChanged(before, current.Destination) {
+			current.Revision = upd.revision
+		}
+		if err = p.Index.UpdateReview(current); err != nil {
 			return nil, err
+		}
+		for i := range rows {
+			if rows[i].ID == upd.id {
+				rows[i] = current
+				break
+			}
 		}
 	}
 	return rows, nil

@@ -56,6 +56,16 @@ func New(baseURL string) *Client {
 	}
 }
 
+// ApplyEndpoint updates the Local API base URL and stored library credentials together.
+func (c *Client) ApplyEndpoint(baseURL, serverID, apiKey string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.BaseURL = strings.TrimRight(baseURL, "/")
+	c.ServerID = serverID
+	c.APIKey = apiKey
+	c.collCache = nil
+}
+
 // ForServer keeps the library header fixed while a confirmed import is in progress.
 func (c *Client) ForServer(id string) (*Client, error) {
 	c.mu.Lock()

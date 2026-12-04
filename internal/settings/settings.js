@@ -309,6 +309,7 @@ async function load() {
   el("stablePoll").value = saved.System.StablePollMs;
   el("stableTimeout").value = saved.System.StableTimeoutMs;
   el("maxQueue").value = saved.System.MaxQueue;
+  el("pdfUploadPages").value = String(saved.System.PDFUploadPages === 5 ? 5 : 0);
   el("retention").value = saved.Index.RetentionDays;
   el("logRetention").value = saved.System.LogRetentionDays;
   el("folderList").replaceChildren();
@@ -375,7 +376,6 @@ el("test").onclick = () => probe(false);
 el("model").onchange = () => { invalidateProbe(); captureProfile(); profileList(); };
 el("key").oninput = () => { el("clearKey").checked = false; invalidateProbe(); hints(); };
 el("clearKey").onchange = () => { if (el("clearKey").checked) el("key").value = ""; invalidateProbe(); hints(); };
-el("addFolder").onclick = () => addFolder().focus();
 el("refreshLogs").onclick = refreshLogs;
 el("copyLogs").onclick = async () => {
   if (!lastLogEntries.length) return;
@@ -422,12 +422,6 @@ el("openLogs").onclick = async () => {
 el("settings").onsubmit = async event => {
   event.preventDefault();
   captureProfile();
-  const ready = profiles.some(p => !p.Disabled && (p.Key || (p.HasKey && !p.ClearKey && saved.Profiles.some(old => old.ID === p.ID && old.Provider === p.Provider))));
-  if (!ready) {
-    activate(el("tab-ai"));
-    el("status").textContent = t("请启用至少一项模型并填入 API 密钥。", "Enable at least one model and enter its API key.");
-    return;
-  }
   const incomplete = profiles.find(p => !p.Model || !Number.isInteger(p.TimeoutSec) || p.TimeoutSec < 1);
   if (incomplete) {
     activate(el("tab-ai"));
@@ -451,7 +445,7 @@ el("settings").onsubmit = async event => {
     PubMed: {Tool: el("tool").value.trim(), Email: el("email").value.trim(), TimeoutSec: number("pubTimeout")},
     WatchDirs: dirs.length || hadFolders ? dirs : saved.WatchDirs,
     System: {AutoVerified: el("autoVerified").checked, AutoStart: el("autoStart").checked, StableWaitMs: number("stableWait"), StablePollMs: number("stablePoll"),
-      StableTimeoutMs: number("stableTimeout"), MaxQueue: number("maxQueue"), LogRetentionDays: number("logRetention")},
+      StableTimeoutMs: number("stableTimeout"), MaxQueue: number("maxQueue"), PDFUploadPages: number("pdfUploadPages"), LogRetentionDays: number("logRetention")},
     Index: {RetentionDays: number("retention")}
   };
   el("fields").disabled = true;

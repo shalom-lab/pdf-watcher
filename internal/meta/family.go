@@ -39,7 +39,15 @@ func FileFamilyKey(path string) string {
 	return ""
 }
 
-var supplementName = regexp.MustCompile("(?i)(?:附件|附录|补充材料|(?:^|[-_ .])(?:mmc|esm|si|suppl|supplement(?:ary)?|appendix)[-_ .0-9]*(?:$|[-_ .]))")
+// Filename cues that this file is supporting material rather than the main article.
+var supplementName = regexp.MustCompile(`(?i)(?:` +
+	`附件|附录|补充材料|附加材料|` +
+	`supporting[\s_.-]*info(?:rmation)?|supporting[\s_.-]*materials?|` +
+	`supplementary[\s_.-]*(?:info(?:rmation)?|materials?|data|files?|figs?|tables?)?|` +
+	`online[\s_.-]*resources?|additional[\s_.-]*files?|data[\s_.-]*sheets?|` +
+	`moesm\d+(?:_esm)?|` +
+	`(?:^|[-_ .])(?:mmc|esm|si|suppl|supplement(?:ary)?|appendix)[-_ .0-9]*(?:$|[-_ .])` +
+	`)`)
 
 func IsSupplement(path string) bool {
 	name := filepath.Base(path)

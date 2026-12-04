@@ -35,9 +35,29 @@ func titleNorm(rec meta.Record) string {
 	return ""
 }
 
-func (p *Pipeline) resolveTarget(r *index.Review, client *zotero.Client) error {
+// parentHint builds the lookup used to hang a supplement onto an ingested paper.
+func parentHint(r index.Review) index.Record {
 	rec := r.Record
-	hit, err := p.Index.FindVerifiedParent(r.ServerID, index.Record{DOI: rec.DOI, PMID: rec.PMID, PMCID: rec.PMCID, TitleNorm: titleNorm(rec), FamilyKey: r.LookupFamily})
+	hint := index.Record{DOI: rec.DOI, PMID: rec.PMID, PMCID: rec.PMCID, TitleNorm: titleNorm(rec), FamilyKey: r.LookupFamily}
+	if !r.Supplement {
+		return hint
+	}
+	// Unverified supplements may still carry the parent title/DOI from the model or filename.
+	if hint.TitleNorm == "" {
+		title := strings.TrimSpace(rec.Title)
+		title = strings.TrimPrefix(title, "[待核验] ")
+		if len([]rune(meta.CatalogueTitle(title))) >= meta.MinTitleNormLen {
+			hint.TitleNorm = meta.CatalogueTitle(title)
+		}
+	}
+	if hint.FamilyKey == "" {
+		hint.FamilyKey = meta.FileFamilyKey(r.Path)
+	}
+	return hint
+}
+
+func (p *Pipeline) resolveTarget(r *index.Review, client *zotero.Client) error {
+	hit, err := p.Index.FindVerifiedParent(r.ServerID, parentHint(*r))
 	if err != nil {
 		return err
 	}

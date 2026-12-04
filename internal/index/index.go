@@ -90,8 +90,10 @@ CREATE INDEX IF NOT EXISTS idx_ingest_item ON ingest_files(server_id, item_key);
 	if err := s.ensureColumn("ingest_files", "family_key", "TEXT"); err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_ingest_family ON ingest_files(server_id, family_key)`)
-	return err
+	if _, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_ingest_family ON ingest_files(server_id, family_key)`); err != nil {
+		return err
+	}
+	return s.heldJobsTable()
 }
 
 func (s *Store) ensureColumn(table, col, typ string) error {
@@ -158,6 +160,29 @@ func (s *Store) FindByFamilyKey(serverID, familyKey string) (*Record, error) {
 	return s.scanOne(`SELECT `+selectCols+` FROM ingest_files WHERE server_id=? AND family_key=? LIMIT 1`, serverID, familyKey)
 }
 
+// RecentVerified returns recently ingested catalogue-backed rows for AI batch grounding.
+func (s *Store) RecentVerified(serverID string, limit int) ([]Record, error) {
+	if limit <= 0 {
+		limit = 40
+	}
+	rows, err := s.db.Query(`SELECT `+selectCols+` FROM ingest_files WHERE server_id=? AND ingested_at>=?
+		AND (source LIKE 'crossref%' OR source LIKE 'pubmed%')
+		ORDER BY ingested_at DESC LIMIT ?`, serverID, s.earliestMatch(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []Record
+	for rows.Next() {
+		hit, err := scanRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, *hit)
+	}
+	return list, rows.Err()
+}
+
 // Match only rows with catalogue provenance. Multiple possible parents or conflicting
 // identifiers require a separate item. Older filename and index-only rows are excluded.
 func (s *Store) FindVerifiedParent(serverID string, candidate Record) (*Record, error) {
@@ -184,13 +209,35 @@ func (s *Store) FindVerifiedParent(serverID string, candidate Record) (*Record, 
 		if differentID(candidate.DOI, hit.DOI) || differentID(candidate.PMID, hit.PMID) || differentID(candidate.PMCID, hit.PMCID) {
 			return nil, nil
 		}
-		// A generic filename stem can only refer to the prior catalogue title.
-		if strings.HasPrefix(candidate.FamilyKey, "stem:") && strings.TrimPrefix(candidate.FamilyKey, "stem:") != hit.TitleNorm {
+		if !familyCompatible(candidate.FamilyKey, hit) {
 			continue
 		}
 		match = hit
 	}
 	return match, rows.Err()
+}
+
+// stem: keys come from filenames and rarely equal the full catalogue title.
+// Accept exact family_key hits, exact title equality, or a long stem contained in the title.
+func familyCompatible(familyKey string, hit *Record) bool {
+	if familyKey == "" || !strings.HasPrefix(familyKey, "stem:") {
+		return true
+	}
+	if hit.FamilyKey != "" && hit.FamilyKey == familyKey {
+		return true
+	}
+	stem := strings.TrimPrefix(familyKey, "stem:")
+	if stem == "" {
+		return false
+	}
+	if stem == hit.TitleNorm {
+		return true
+	}
+	title := hit.TitleNorm
+	if title == "" {
+		return false
+	}
+	return strings.Contains(title, stem) || strings.Contains(stem, title)
 }
 
 func differentID(a, b string) bool { return a != "" && b != "" && !strings.EqualFold(a, b) }

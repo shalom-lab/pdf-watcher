@@ -105,6 +105,14 @@ func Run() error {
 	a.watch = NewWatcherHub(log, pipe)
 
 	cfg.OnChange(func(c config.Config) {
+		if c.Zotero.LocalAPIURL != activeURL {
+			activeURL = c.Zotero.LocalAPIURL
+			zc.ApplyEndpoint(c.Zotero.LocalAPIURL, c.Zotero.ServerID, c.Zotero.APIKey)
+			a.log.Info("-", "zotero", "local API URL updated")
+		} else {
+			zc.ServerID = c.Zotero.ServerID
+			zc.APIKey = c.Zotero.APIKey
+		}
 		idx.SetRetentionDays(c.Index.RetentionDays)
 		if err := log.SetRetentionDays(c.System.LogRetentionDays); err != nil {
 			log.Warn("-", "log_retention", err.Error())
@@ -332,16 +340,6 @@ func (a *App) rebuildMenu() {
 	mGuideEn.Click(func() { go a.openGuide("en") })
 	mColl := mHelp.AddSubMenuItem(i18n.T("tray.exportCollections"), "")
 	mColl.Click(func() { go a.exportCollectionsCSV() })
-
-	mLang := systray.AddMenuItem(i18n.T("tray.language"), "")
-	mZh := mLang.AddSubMenuItemCheckbox(i18n.T("tray.lang.zh"), "", i18n.Get() == i18n.ZhCN)
-	mEn := mLang.AddSubMenuItemCheckbox(i18n.T("tray.lang.en"), "", i18n.Get() == i18n.En)
-	mZh.Click(func() { a.setLang("zh-CN") })
-	mEn.Click(func() { a.setLang("en") })
-
-	autoOn := win.AutoStartEnabledReg(config.AppName)
-	mAuto := systray.AddMenuItemCheckbox(i18n.T("tray.autoStart"), "", autoOn)
-	mAuto.Click(func() { go a.toggleAutoStart() })
 
 	systray.AddSeparator()
 	mQuit := systray.AddMenuItem(i18n.T("tray.quit"), "")

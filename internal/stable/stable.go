@@ -1,6 +1,7 @@
 package stable
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -8,6 +9,9 @@ import (
 
 // ExclusiveOpener tries to open a file exclusively. Injected for tests / Windows.
 type ExclusiveOpener func(path string) error
+
+// ErrTimeout means the file never stayed still long enough before the deadline.
+var ErrTimeout = errors.New("stable wait timeout")
 
 type Options struct {
 	Wait      time.Duration
@@ -33,7 +37,7 @@ func WaitReady(path string, opt Options) error {
 
 	for {
 		if time.Now().After(deadline) {
-			return fmt.Errorf("stable wait timeout")
+			return ErrTimeout
 		}
 		fi, err := os.Stat(path)
 		if err != nil {

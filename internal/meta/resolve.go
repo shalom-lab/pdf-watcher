@@ -24,12 +24,22 @@ type ResolveInput struct {
 	Title, Subject string // PDF Info title and subject, when present
 }
 
-const NoMatch = "no catalogue record matched the document"
+const (
+	NoMatch = "no catalogue record matched the document"
+
+	WarnAIFailedPrefix = "AI identification failed:"
+	WarnAIEmpty        = "AI did not identify this document"
+)
 
 var (
 	referenceHeading = regexp.MustCompile("(?im)(?:^|\\n)\\s*(?:[0-9.]+\\s*)?(?:references|bibliography|参考文献)\\s*[:：]?(?:\\s*$|\\s*\\[?1[.\\]])")
 	validPMID        = regexp.MustCompile("^[1-9][0-9]{0,8}$")
 )
+
+// IsAIFailure reports transient identification problems that should be retried later.
+func IsAIFailure(rec Record) bool {
+	return strings.HasPrefix(rec.Warn, WarnAIFailedPrefix) || rec.Warn == WarnAIEmpty
+}
 
 // titleKey tolerates PDF layout artifacts without stripping meaningful words like "supplement".
 func titleKey(s string) string {
@@ -54,38 +64,130 @@ func frontMatter(text string) string {
 	return strings.TrimSpace(front)
 }
 
-func (r *Resolver) ResolveFull(in ResolveInput) Record {
-	front := frontMatter(in.Text)
-	if front == "" && in.LayoutPage != nil {
-		front = frontMatter(in.LayoutPage())
-		in.LayoutPage = nil
-	}
-	title := strings.TrimSpace(in.Title)
-	header := titleKey(front)
-	ids := MergeIDs(ExtractIDs(in.Subject), ExtractIDs(front))
-	ids = MergeIDs(ids, ExtractIDsFromPath(in.Path))
-	supported := func(rec Record) bool {
-		key := titleKey(rec.Title)
-		if key == "" {
-			return false
-		}
-		if key == titleKey(title) || (usefulTitle(rec.Title) && strings.Contains(header, key)) {
-			return true
-		}
-		// A short title must match a whole title line.
-		for _, line := range strings.Split(front, "\n") {
-			if titleKey(line) == key {
-				return true
-			}
-		}
+type docContext struct {
+	path, title, subject, front, header string
+	ids                                 IDs
+	layout                              func() string
+}
+
+func (d *docContext) supported(rec Record) bool {
+	key := titleKey(rec.Title)
+	if key == "" {
 		return false
 	}
-	hints, hasPage, aiErr := r.modelHints(in, front)
+	if key == titleKey(d.title) || (usefulTitle(rec.Title) && strings.Contains(d.header, key)) {
+		return true
+	}
+	for _, line := range strings.Split(d.front, "\n") {
+		if titleKey(line) == key {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *docContext) refreshFront(front string) {
+	d.front = front
+	d.header = titleKey(front)
+}
+
+func (d *docContext) applyLayout() bool {
+	if d.layout == nil {
+		return false
+	}
+	layout := frontMatter(d.layout())
+	d.layout = nil
+	if layout == "" {
+		return false
+	}
+	d.refreshFront(layout)
+	return true
+}
+
+func newDocContext(in ResolveInput) docContext {
+	front := frontMatter(in.Text)
+	layout := in.LayoutPage
+	if front == "" && layout != nil {
+		front = frontMatter(layout())
+		layout = nil
+	}
+	ids := MergeIDs(ExtractIDs(in.Subject), ExtractIDs(front))
+	ids = MergeIDs(ids, ExtractIDsFromPath(in.Path))
+	return docContext{
+		path: in.Path, title: strings.TrimSpace(in.Title), subject: in.Subject,
+		front: front, header: titleKey(front), ids: ids, layout: layout,
+	}
+}
+
+// Resolve picks the main-article or supplement identification path.
+func (r *Resolver) Resolve(in ResolveInput) Record {
+	if IsSupplement(in.Path) {
+		return r.ResolveSupplement(in)
+	}
+	return r.ResolveFull(in)
+}
+
+// ResolveSupplement identifies the parent paper for supporting files.
+// Empty model hints are not a failure: filename family matching can still attach later.
+func (r *Resolver) ResolveSupplement(in ResolveInput) Record {
+	doc := newDocContext(in)
+	hints, _, aiErr := r.modelParentHints(in, doc.front)
 	if aiErr != nil {
-		return reviewRecord(in.Path, "AI identification failed: "+aiErr.Error())
+		return reviewRecord(in.Path, WarnAIFailedPrefix+" "+aiErr.Error())
+	}
+
+	pathIDs := ExtractIDsFromPath(in.Path)
+	// Prefer path + model parent IDs. Body text of SI is full of reference DOIs.
+	ids := MergeIDs(pathIDs, hints.parentIdentifiers())
+	if ids != (IDs{}) {
+		hit, err := r.lookupIDs(ids)
+		if err != nil {
+			return reviewRecord(in.Path, err.Error())
+		}
+		if hit.Title != "" {
+			pathOK := pathIDs != (IDs{}) && confirmsIDs(hit, pathIDs)
+			titleOK := usefulTitle(hints.Title) && (titleKey(hints.Title) == titleKey(hit.Title) ||
+				strings.Contains(titleKey(hit.Title), titleKey(hints.Title)) ||
+				strings.Contains(titleKey(hints.Title), titleKey(hit.Title)))
+			if pathOK || hints.matches(hit) || titleOK {
+				if !pathOK {
+					hit.Source += "+ai-id"
+				}
+				return hit
+			}
+		}
+	}
+	if usefulTitle(hints.Title) && hints.FirstAuthorLastName != "" {
+		hit, err := r.lookupTitle(hints.Title)
+		if err != nil {
+			return reviewRecord(in.Path, err.Error())
+		}
+		if hints.matches(hit) && confirmsIDs(hit, ids) {
+			return hit
+		}
+	}
+
+	rec := reviewRecord(in.Path, NoMatch)
+	// Keep parent cues on the placeholder so index matching can still find an ingested paper.
+	if usefulTitle(hints.Title) {
+		rec.Title = hints.Title
+	}
+	if ids := hints.parentIdentifiers(); ids != (IDs{}) {
+		rec.DOI, rec.PMID, rec.PMCID = ids.DOI, ids.PMID, ids.PMCID
+	} else if pathIDs := ExtractIDsFromPath(in.Path); pathIDs != (IDs{}) {
+		rec.DOI, rec.PMID, rec.PMCID = pathIDs.DOI, pathIDs.PMID, pathIDs.PMCID
+	}
+	return rec
+}
+
+func (r *Resolver) ResolveFull(in ResolveInput) Record {
+	doc := newDocContext(in)
+	hints, hasPage, aiErr := r.modelHints(in, doc.front)
+	if aiErr != nil {
+		return reviewRecord(in.Path, WarnAIFailedPrefix+" "+aiErr.Error())
 	}
 	if hints == (searchHints{}) {
-		return reviewRecord(in.Path, "AI did not identify this document")
+		return reviewRecord(in.Path, WarnAIEmpty)
 	}
 	modelSupports := func(rec Record) bool {
 		if rec.Title == "" {
@@ -94,114 +196,163 @@ func (r *Resolver) ResolveFull(in ResolveInput) Record {
 		if usefulTitle(hints.Title) && titleKey(hints.Title) == titleKey(rec.Title) {
 			return true
 		}
-		candidate := hints.identifiers(front, hasPage)
+		candidate := hints.identifiers(doc.front, hasPage)
 		return candidate != (IDs{}) && confirmsIDs(rec, candidate)
 	}
-	rec, err := r.lookupIDs(ids)
+
+	rec, err := r.lookupIDs(doc.ids)
 	if err != nil {
 		return reviewRecord(in.Path, err.Error())
 	}
-	if supported(rec) && modelSupports(rec) {
+	if doc.supported(rec) && modelSupports(rec) {
 		return rec
 	}
 
-	if in.LayoutPage != nil {
-		if layout := frontMatter(in.LayoutPage()); layout != "" {
-			front = layout
-			header = titleKey(front)
-			if supported(rec) && modelSupports(rec) {
-				return rec
-			}
-			layoutIDs := MergeIDs(ExtractIDs(in.Subject), ExtractIDs(front))
-			layoutIDs = MergeIDs(layoutIDs, ExtractIDsFromPath(in.Path))
-			if layoutIDs != (IDs{}) && layoutIDs != ids {
-				ids = layoutIDs
-				hit, err := r.lookupIDs(ids)
-				if err != nil {
-					return reviewRecord(in.Path, err.Error())
-				}
-				rec = hit
-				if supported(hit) && modelSupports(hit) {
-					return hit
-				}
-			}
-		}
+	rec, ok, err := r.corroborateAfterLayout(&doc, rec, modelSupports)
+	if err != nil {
+		return reviewRecord(in.Path, err.Error())
 	}
-	// Only catalogue records corroborated by the document can become citations.
-	var modelTitle string
-	if hints != (searchHints{}) {
-		visual := hasPage && usefulTitle(hints.Title) && strings.TrimSpace(hints.FirstAuthorLastName) != ""
-		if usefulTitle(hints.Title) && strings.Contains(header, titleKey(hints.Title)) {
-			modelTitle = hints.Title
-		}
-		candidate := hints.identifiers(front, visual)
-		if candidate != (IDs{}) {
-			candidate = MergeIDs(candidate, ids)
-			hit := rec
-			if candidate != ids {
-				hit, err = r.lookupIDs(candidate)
-			}
-			if err != nil {
-				return reviewRecord(in.Path, err.Error())
-			}
-			if confirmsIDs(hit, ids) && (supported(hit) || (visual && hints.matches(hit))) {
-				hit.Source += "+ai-id"
-				return hit
-			}
-		}
-		if usefulTitle(hints.Title) && hints.FirstAuthorLastName != "" {
-			hit, err := r.lookupTitle(hints.Title)
-			if err != nil {
-				return reviewRecord(in.Path, err.Error())
-			}
-			if hints.matches(hit) && confirmsIDs(hit, ids) && confirmsIDs(hit, candidate) {
-				return hit
-			}
-		}
+	if ok {
+		return rec
 	}
 
-	// Query only bounded title hints. Title-only searches also need an author in the document.
+	if hit, ok, err := r.corroborateWithAIHints(&doc, hints, hasPage, rec); ok || err != nil {
+		if err != nil {
+			return reviewRecord(in.Path, err.Error())
+		}
+		return hit
+	}
+
+	if hit, ok, err := r.corroborateByTitleHints(&doc, hints, modelSupports); ok || err != nil {
+		if err != nil {
+			return reviewRecord(in.Path, err.Error())
+		}
+		return hit
+	}
+	return reviewRecord(in.Path, NoMatch)
+}
+
+func (r *Resolver) corroborateAfterLayout(doc *docContext, rec Record, modelSupports func(Record) bool) (Record, bool, error) {
+	if !doc.applyLayout() {
+		return rec, false, nil
+	}
+	if doc.supported(rec) && modelSupports(rec) {
+		return rec, true, nil
+	}
+	layoutIDs := MergeIDs(ExtractIDs(doc.subject), ExtractIDs(doc.front))
+	layoutIDs = MergeIDs(layoutIDs, ExtractIDsFromPath(doc.path))
+	if layoutIDs == (IDs{}) || layoutIDs == doc.ids {
+		return rec, false, nil
+	}
+	doc.ids = layoutIDs
+	hit, err := r.lookupIDs(doc.ids)
+	if err != nil {
+		return Record{}, false, err
+	}
+	if doc.supported(hit) && modelSupports(hit) {
+		return hit, true, nil
+	}
+	return hit, false, nil
+}
+
+func (r *Resolver) corroborateWithAIHints(doc *docContext, hints searchHints, hasPage bool, rec Record) (Record, bool, error) {
+	if hints == (searchHints{}) {
+		return Record{}, false, nil
+	}
+	visual := hasPage && usefulTitle(hints.Title) && strings.TrimSpace(hints.FirstAuthorLastName) != ""
+	candidate := hints.identifiers(doc.front, visual)
+	if candidate != (IDs{}) {
+		candidate = MergeIDs(candidate, doc.ids)
+		hit := rec
+		var err error
+		if candidate != doc.ids {
+			hit, err = r.lookupIDs(candidate)
+		}
+		if err != nil {
+			return Record{}, false, err
+		}
+		if confirmsIDs(hit, doc.ids) && (doc.supported(hit) || (visual && hints.matches(hit))) {
+			hit.Source += "+ai-id"
+			return hit, true, nil
+		}
+	}
+	if usefulTitle(hints.Title) && hints.FirstAuthorLastName != "" {
+		hit, err := r.lookupTitle(hints.Title)
+		if err != nil {
+			return Record{}, false, err
+		}
+		if hints.matches(hit) && confirmsIDs(hit, doc.ids) && confirmsIDs(hit, candidate) {
+			return hit, true, nil
+		}
+	}
+	return Record{}, false, nil
+}
+
+func (r *Resolver) corroborateByTitleHints(doc *docContext, hints searchHints, modelSupports func(Record) bool) (Record, bool, error) {
+	var modelTitle string
+	if usefulTitle(hints.Title) && strings.Contains(doc.header, titleKey(hints.Title)) {
+		modelTitle = hints.Title
+	}
 	seen := map[string]bool{}
-	for _, hint := range []string{title, modelTitle, TitleFromFilename(in.Path), TitleFromText(front)} {
+	for _, hint := range []string{doc.title, modelTitle, TitleFromFilename(doc.path), TitleFromText(doc.front)} {
 		key := titleKey(hint)
-		if seen[key] || !usefulTitle(hint) || (key != titleKey(title) && !strings.Contains(header, key)) {
+		if seen[key] || !usefulTitle(hint) || (key != titleKey(doc.title) && !strings.Contains(doc.header, key)) {
 			continue
 		}
 		seen[key] = true
 		hit, err := r.lookupTitle(hint)
 		if err != nil {
-			return reviewRecord(in.Path, err.Error())
+			return Record{}, false, err
 		}
-		if !supported(hit) || !modelSupports(hit) || !confirmsIDs(hit, ids) {
+		if !doc.supported(hit) || !modelSupports(hit) || !confirmsIDs(hit, doc.ids) {
 			continue
 		}
-		if authorInHeader(hit, front) {
-			return hit
+		if authorInHeader(hit, doc.front) {
+			return hit, true, nil
 		}
 	}
-	return reviewRecord(in.Path, NoMatch)
+	return Record{}, false, nil
 }
 
 // Try each configured model once. A valid reply ends failover. Conflicting
 // catalogue evidence is handled by the resolver, never by polling more models.
 func (r *Resolver) modelHints(in ResolveInput, front string) (searchHints, bool, error) {
+	return r.runModels(in, front, false)
+}
+
+func (r *Resolver) modelParentHints(in ResolveInput, front string) (searchHints, bool, error) {
+	return r.runModels(in, front, true)
+}
+
+func (r *Resolver) runModels(in ResolveInput, front string, parent bool) (searchHints, bool, error) {
 	if len(r.Models) == 0 {
 		return searchHints{}, false, errors.New("configure an AI model and API key")
 	}
 	if in.PDFPath == "" && front == "" {
+		if parent {
+			// Filename-only supplements can still attach via FileFamilyKey.
+			return searchHints{}, false, nil
+		}
 		return searchHints{}, false, errors.New("no text available for AI identification")
 	}
 	var lastErr error
 	for _, model := range r.Models {
+		var hints searchHints
 		var err error
 		if in.PDFPath != "" || front != "" {
-			var hints searchHints
-			hints, err = model.searchHints(front, in.PDFPath)
+			if parent {
+				hints, err = model.searchParentHints(front, in.PDFPath)
+			} else {
+				hints, err = model.searchHints(front, in.PDFPath)
+			}
 			if err == nil {
 				if hints.Title != "" || hints.IDs != (IDs{}) {
 					return hints, in.PDFPath != "", nil
 				}
-				// An empty but valid reply can also mean this is a supplement.
+				// Empty JSON is a valid "no cues" answer; stop failover for supplements.
+				if parent {
+					return searchHints{}, in.PDFPath != "", nil
+				}
 				lastErr = nil
 				continue
 			}

@@ -16,6 +16,9 @@ import (
 
 const AppName = "pdf-watcher"
 
+// Shared limits for YAML normalize and the settings form.
+const MinStableWaitMs = 60000
+
 // AI configures the Responses models used to read title and identifier hints.
 type AI struct {
 	DefaultProfile string         `yaml:"defaultProfile"`
@@ -79,6 +82,8 @@ type System struct {
 	StablePollMs     int  `yaml:"stablePollMs"`
 	StableTimeoutMs  int  `yaml:"stableTimeoutMs"`
 	MaxQueue         int  `yaml:"maxQueue"`
+	// PDFUploadPages is how many leading pages AI receives. 0 uploads the full PDF.
+	PDFUploadPages int `yaml:"pdfUploadPages"`
 }
 
 type PubMed struct {
@@ -151,6 +156,7 @@ func Default() Config {
 			StablePollMs:     500,
 			StableTimeoutMs:  120000,
 			MaxQueue:         200,
+			PDFUploadPages:   0,
 		},
 		Index: IndexCfg{RetentionDays: 0},
 		UI:    UI{Language: ""},
@@ -229,8 +235,8 @@ func normalize(c *Config) {
 	if c.System.LogRetentionDays < 0 {
 		c.System.LogRetentionDays = 30
 	}
-	if c.System.StableWaitMs < 60000 {
-		c.System.StableWaitMs = 60000
+	if c.System.StableWaitMs < MinStableWaitMs {
+		c.System.StableWaitMs = MinStableWaitMs
 	}
 	if c.System.StablePollMs <= 0 {
 		c.System.StablePollMs = 500
@@ -243,6 +249,12 @@ func normalize(c *Config) {
 	}
 	if c.System.MaxQueue <= 0 {
 		c.System.MaxQueue = 200
+	}
+	if c.System.PDFUploadPages < 0 {
+		c.System.PDFUploadPages = 0
+	}
+	if c.System.PDFUploadPages > 50 {
+		c.System.PDFUploadPages = 50
 	}
 }
 
