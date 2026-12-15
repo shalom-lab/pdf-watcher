@@ -22,6 +22,7 @@ import (
 	"pdf-watcher/internal/logx"
 	"pdf-watcher/internal/pipeline"
 	"pdf-watcher/internal/settings"
+	"pdf-watcher/internal/version"
 	"pdf-watcher/internal/win"
 	"pdf-watcher/internal/zotero"
 )
@@ -298,6 +299,7 @@ func (a *App) rebuildMenu() {
 	})
 
 	mHelp := systray.AddMenuItem(i18n.T("tray.help"), "")
+	mHelp.AddSubMenuItem(fmt.Sprintf(i18n.T("tray.version"), version.Version), "").Disable()
 	mRaw := mHelp.AddSubMenuItem(i18n.T("tray.rawConfig"), "")
 	mRaw.Click(func() {
 		if err := win.OpenNotepad(a.cfg.Path()); err != nil {
