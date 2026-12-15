@@ -10,8 +10,12 @@ var tempExts = map[string]struct{}{
 	".ds_store": {}, ".swp": {}, ".lock": {}, ".$$$": {},
 }
 
-var allowedExts = map[string]struct{}{
+var documentExts = map[string]struct{}{
 	".pdf": {}, ".docx": {},
+}
+
+var archiveExts = map[string]struct{}{
+	".zip": {},
 }
 
 var blacklistDirs = map[string]struct{}{
@@ -36,8 +40,10 @@ func ShouldProcess(path string, extraIgnore []string) bool {
 	if _, ok := tempExts[ext]; ok {
 		return false
 	}
-	if _, ok := allowedExts[ext]; !ok {
-		return false
+	if _, ok := documentExts[ext]; !ok {
+		if _, ok := archiveExts[ext]; !ok {
+			return false
+		}
 	}
 	parts := splitPath(path)
 	for _, p := range parts {
@@ -63,7 +69,13 @@ func ShouldProcess(path string, extraIgnore []string) bool {
 
 func IsAllowedExt(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
-	_, ok := allowedExts[ext]
+	_, ok := documentExts[ext]
+	return ok
+}
+
+func IsZip(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	_, ok := archiveExts[ext]
 	return ok
 }
 

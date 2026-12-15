@@ -1,6 +1,6 @@
 # pdf-watcher User Guide
 
-Watch a local folder (e.g. Nutstore sync) for new **PDF / DOCX** files, resolve bibliographic metadata via Crossref / PubMed, then review the destination collection and confirm the import through the **Zotero 10 Local API**.
+Watch a local folder (e.g. Nutstore sync) for new **PDF / DOCX** files (and **ZIP** archives, which are unpacked automatically), resolve bibliographic metadata via Crossref / PubMed, then review the destination collection and confirm the import through the **Zotero 10 Local API**.
 
 ## Before you start
 
@@ -12,7 +12,7 @@ Watch a local folder (e.g. Nutstore sync) for new **PDF / DOCX** files, resolve 
 ## Everyday use
 
 1. Tray → **Add folder** (top-level only; subfolders are not watched)
-2. Drop or sync PDF/DOCX into that folder. Identification begins after the size and modification time remain unchanged for one minute; another change restarts the wait.
+2. Drop or sync PDF/DOCX or ZIP into that folder. After a ZIP stabilizes, the program unpacks it into the same folder and then identifies the extracted PDF/DOCX files; the original ZIP is left in place. Identification begins after the size and modification time remain unchanged for one minute; another change restarts the wait.
 3. Select **View details** in the notification to check the destination collection and open the document or DOI. Choose **Confirm import** or **Attach to existing item**. Dismissed notifications remain available under **Pending review** in the tray after restart.
 4. Collections: **pdf-watcher → folder name** (if two watches share a basename, names become `parent/folder`)
 

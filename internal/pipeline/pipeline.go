@@ -4,15 +4,18 @@ import (
 	"crypto/rand"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"pdf-watcher/internal/config"
 	"pdf-watcher/internal/extract"
+	"pdf-watcher/internal/filter"
 	"pdf-watcher/internal/index"
 	"pdf-watcher/internal/logx"
 	"pdf-watcher/internal/stable"
+	"pdf-watcher/internal/unzip"
 	"pdf-watcher/internal/zotero"
 )
 
@@ -262,13 +265,16 @@ func (p *Pipeline) Enqueue(job Job) {
 }
 
 func (p *Pipeline) admit(job Job) {
-	if !p.ZoteroOK() {
-		p.hold(job, holdZotero, time.Time{})
-		return
-	}
-	if len(p.getCfg().AI.ActiveProfiles()) == 0 {
-		p.hold(job, holdAI, time.Time{})
-		return
+	// ZIP unpack does not need Zotero or AI; extracted documents still do.
+	if !filter.IsZip(job.Path) {
+		if !p.ZoteroOK() {
+			p.hold(job, holdZotero, time.Time{})
+			return
+		}
+		if len(p.getCfg().AI.ActiveProfiles()) == 0 {
+			p.hold(job, holdAI, time.Time{})
+			return
+		}
 	}
 	if _, busy := p.working.Load(job.Path); busy {
 		return
@@ -373,6 +379,11 @@ func (p *Pipeline) process(job Job) {
 	path := job.Path
 	p.Log.Info(path, "start", "begin")
 
+	if filter.IsZip(path) {
+		p.processZip(job)
+		return
+	}
+
 	if !p.ZoteroOK() {
 		if _, err := p.Zotero.Probe(); err != nil {
 			p.setZoteroOK(false)
@@ -447,4 +458,30 @@ func (p *Pipeline) process(job Job) {
 		Job: job, ServerID: serverID, Hash: hash,
 		Text: ex.Text, Title: ex.Title, Subject: ex.Subject,
 	})
+}
+
+func (p *Pipeline) processZip(job Job) {
+	path := job.Path
+	dest := job.WatchDir
+	if dest == "" {
+		dest = filepath.Dir(path)
+	}
+	written, err := unzip.Extract(path, dest)
+	if err != nil {
+		p.Log.Error(path, "unzip", err.Error())
+		return
+	}
+	var ignore []string
+	if wd, ok := config.FindWatchDir(p.getCfg().WatchDirs, job.WatchDir); ok {
+		ignore = wd.IgnoreNames
+	}
+	var queued int
+	for _, out := range written {
+		if !filter.ShouldProcess(out, ignore) {
+			continue
+		}
+		p.Enqueue(Job{Path: out, WatchDir: job.WatchDir, CollectionID: job.CollectionID})
+		queued++
+	}
+	p.Log.Infof(path, "unzip", "files=%d queued=%d dest=%s", len(written), queued, dest)
 }

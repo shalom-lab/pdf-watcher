@@ -4,7 +4,7 @@
 
 <img src="logo.svg" alt="pdf-watcher logo" width="128" />
 
-**从文件夹识别 PDF / DOCX，核对题录与文集后收进 Zotero 10**
+**从文件夹识别 PDF / DOCX（ZIP 会自动解压），核对题录与文集后收进 Zotero 10**
 
 [![Platform](https://img.shields.io/badge/platform-Windows-0078D4?logo=windows&logoColor=white)](https://github.com/shalom-lab/pdf-watcher)
 [![Go](https://img.shields.io/badge/Go-1.26.2+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
@@ -20,7 +20,7 @@
 
 1. 在 Windows 10 / 11 上打开 Zotero 10，在 **设置 → 高级** 中勾选「允许本计算机上的其他应用程序与 Zotero 通信」。
 2. 双击 `pdf-watcher.exe`，或在 exe 所在目录用 PowerShell 运行 `.\pdf-watcher.exe`。启动通知会显示监听状态；左键或右键点击任务栏通知区域的托盘图标，选择 **添加目录**。启动失败会弹出错误说明。
-3. 在 **打开设置 → 模型服务** 配置至少一项启用且有 API 密钥的模型。把 PDF 或 DOCX 放入监听目录。坚果云请选择文件已完整下载的标准同步目录。文件的大小和修改时间连续 1 分钟不变后才开始识别；再次变化会重新计时。
+3. 在 **打开设置 → 模型服务** 配置至少一项启用且有 API 密钥的模型。把 PDF、DOCX 或 ZIP 放入监听目录。遇到 ZIP 时程序会先解压到同一文件夹，再处理其中的 PDF/DOCX。坚果云请选择文件已完整下载的标准同步目录。文件的大小和修改时间连续 1 分钟不变后才开始识别；再次变化会重新计时。
 4. 收到通知后点 **查看详情**，核对论文和目标文集，再点 **确认入库**。首次写入时，在 Zotero 的授权框中选择 **Always Allow**。
 
 ## 确认时能看到什么
