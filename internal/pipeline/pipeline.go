@@ -3,8 +3,11 @@ package pipeline
 import (
 	"crypto/rand"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +28,7 @@ const (
 	holdRetry  = "retry"
 
 	aiRetryDelay     = 5 * time.Minute
+	netRetryDelay    = 45 * time.Second
 	stableRetryDelay = 5 * time.Second
 	processWorkers   = 2
 )
@@ -37,7 +41,6 @@ type Job struct {
 
 type heldJob struct {
 	Job
-	Reason     string
 	RetryAfter time.Time
 }
 
@@ -56,23 +59,19 @@ type Pipeline struct {
 	workers chan struct{}
 	ready   chan Job
 
-	stabilizing sync.Map // path -> struct{}
-	working     sync.Map // path -> struct{}
-	reviewMu    sync.Mutex
-	OnReview    func(index.Review)
+	reviewMu sync.Mutex
+	OnReview func(index.Review)
 
-	pausedMu sync.RWMutex
-	paused   bool
+	paused atomic.Bool
 
 	zoteroOK  atomic.Bool
 	backoff   time.Duration
 	pendingMu sync.Mutex
 	pending   map[string]heldJob
+	active    map[string]bool // one slot through stabilization, processing and AI; true if changed again
 
-	batchOnce sync.Once
-	batchMu   sync.Mutex
-	batches   map[string]*batchBucket
-	batching  sync.Map // path -> struct{}; waiting for multi-file AI round
+	batchMu sync.Mutex
+	batches map[string]*batchBucket
 }
 
 func New(getCfg func() config.Config, log *logx.Logger, idx *index.Store, zc *zotero.Client, excl stable.ExclusiveOpener) *Pipeline {
@@ -86,6 +85,8 @@ func New(getCfg func() config.Config, log *logx.Logger, idx *index.Store, zc *zo
 		ready:     make(chan Job, 256),
 		backoff:   5 * time.Second,
 		pending:   map[string]heldJob{},
+		active:    map[string]bool{},
+		batches:   map[string]*batchBucket{},
 	}
 }
 
@@ -98,16 +99,12 @@ func (p *Pipeline) Start() {
 }
 
 func (p *Pipeline) SetPaused(v bool) {
-	p.pausedMu.Lock()
-	p.paused = v
-	p.pausedMu.Unlock()
+	if p.paused.Swap(v) && !v {
+		p.flushHeld()
+	}
 }
 
-func (p *Pipeline) Paused() bool {
-	p.pausedMu.RLock()
-	defer p.pausedMu.RUnlock()
-	return p.paused
-}
+func (p *Pipeline) Paused() bool { return p.paused.Load() }
 
 func (p *Pipeline) ZoteroOK() bool { return p.zoteroOK.Load() }
 
@@ -133,30 +130,22 @@ func (p *Pipeline) maxQueue() int {
 	return max
 }
 
-func (p *Pipeline) activeCount() int {
-	n := len(p.ready)
-	p.stabilizing.Range(func(any, any) bool { n++; return true })
-	p.working.Range(func(any, any) bool { n++; return true })
-	p.batching.Range(func(any, any) bool { n++; return true })
+func (p *Pipeline) hold(job Job, reason string, retryAfter time.Time) {
 	p.pendingMu.Lock()
-	n += len(p.pending)
-	p.pendingMu.Unlock()
-	return n
+	defer p.pendingMu.Unlock()
+	p.holdLocked(job, reason, retryAfter)
 }
 
-func (p *Pipeline) hold(job Job, reason string, retryAfter time.Time) {
-	cfgMax := p.maxQueue()
-	p.pendingMu.Lock()
+func (p *Pipeline) holdLocked(job Job, reason string, retryAfter time.Time) {
 	_, existed := p.pending[job.Path]
-	if !existed && len(p.pending) >= cfgMax {
-		p.pendingMu.Unlock()
-		p.Log.Error(job.Path, "queue", "held full; drop reason="+reason)
-		return
+	p.pending[job.Path] = heldJob{Job: job, RetryAfter: retryAfter}
+	p.persistJob(job, reason, retryAfter)
+	if !existed {
+		p.Log.Infof(job.Path, "queue", "held reason=%s (n=%d)", reason, len(p.pending))
 	}
-	p.pending[job.Path] = heldJob{Job: job, Reason: reason, RetryAfter: retryAfter}
-	n := len(p.pending)
-	p.pendingMu.Unlock()
+}
 
+func (p *Pipeline) persistJob(job Job, reason string, retryAfter time.Time) {
 	retryUnix := int64(0)
 	if !retryAfter.IsZero() {
 		retryUnix = retryAfter.Unix()
@@ -167,15 +156,10 @@ func (p *Pipeline) hold(job Job, reason string, retryAfter time.Time) {
 	}); err != nil {
 		p.Log.Warn(job.Path, "queue", "persist held: "+err.Error())
 	}
-	if !existed {
-		p.Log.Infof(job.Path, "queue", "held reason=%s (n=%d)", reason, n)
-	}
 }
 
-func (p *Pipeline) unhold(path string) {
-	p.pendingMu.Lock()
+func (p *Pipeline) clearHeldLocked(path string) {
 	delete(p.pending, path)
-	p.pendingMu.Unlock()
 	if err := p.Index.DeleteHeldJob(path); err != nil {
 		p.Log.Warn(path, "queue", "clear held: "+err.Error())
 	}
@@ -193,8 +177,7 @@ func (p *Pipeline) restoreHeld() {
 	p.pendingMu.Lock()
 	for _, row := range rows {
 		h := heldJob{
-			Job:    Job{Path: row.Path, WatchDir: row.WatchDir, CollectionID: row.CollectionID},
-			Reason: row.Reason,
+			Job: Job{Path: row.Path, WatchDir: row.WatchDir, CollectionID: row.CollectionID},
 		}
 		if row.RetryAfter > 0 {
 			h.RetryAfter = time.Unix(row.RetryAfter, 0)
@@ -207,39 +190,59 @@ func (p *Pipeline) restoreHeld() {
 	p.flushHeld()
 }
 
-func (p *Pipeline) canRelease(h heldJob) bool {
-	switch h.Reason {
-	case holdZotero:
-		return p.ZoteroOK()
-	case holdAI:
-		return p.ZoteroOK() && len(p.getCfg().AI.ActiveProfiles()) > 0
-	case holdRetry:
-		return p.ZoteroOK() && len(p.getCfg().AI.ActiveProfiles()) > 0 &&
-			(h.RetryAfter.IsZero() || !time.Now().Before(h.RetryAfter))
-	default:
-		return p.ZoteroOK()
+// Re-check settings at each handoff. A removed or ignored file must never
+// be sent to a model just because an earlier event was persisted.
+func (p *Pipeline) refreshJob(job *Job, cfg config.Config) (keep, enabled bool) {
+	if job.WatchDir != "" {
+		d, ok := config.FindWatchDir(cfg.WatchDirs, job.WatchDir)
+		if !ok || !filter.ShouldProcess(job.Path, d.IgnoreNames) {
+			return false, false
+		}
+		job.CollectionID = d.CollectionID
+		if !d.Enable {
+			return true, false
+		}
 	}
+	return true, !p.Paused()
+}
+
+func (p *Pipeline) waitReason(job Job, cfg config.Config) string {
+	if !filter.IsZip(job.Path) {
+		if !p.ZoteroOK() {
+			return holdZotero
+		}
+		if len(cfg.AI.ActiveProfiles()) == 0 {
+			return holdAI
+		}
+	}
+	return ""
 }
 
 func (p *Pipeline) flushHeld() {
 	p.pendingMu.Lock()
-	var ready []heldJob
+	defer p.pendingMu.Unlock()
+	cfg := p.getCfg()
+	limit := p.maxQueue()
 	for path, h := range p.pending {
-		if p.canRelease(h) {
-			ready = append(ready, h)
+		if _, busy := p.active[path]; busy {
+			continue
+		}
+		keep, enabled := p.refreshJob(&h.Job, cfg)
+		if !keep {
+			p.clearHeldLocked(path)
+			continue
+		}
+		if !enabled || len(p.active) >= limit || time.Now().Before(h.RetryAfter) || p.waitReason(h.Job, cfg) != "" {
+			continue
+		}
+		// Retain the SQLite row until processing finishes, including the AI window.
+		if filter.IsZip(path) {
+			// Extraction is not idempotent. Do not unpack a partial batch again on restart.
+			p.clearHeldLocked(path)
+		} else {
 			delete(p.pending, path)
 		}
-	}
-	p.pendingMu.Unlock()
-	if len(ready) == 0 {
-		return
-	}
-	p.Log.Infof("-", "queue", "resuming held=%d", len(ready))
-	for _, h := range ready {
-		if err := p.Index.DeleteHeldJob(h.Path); err != nil {
-			p.Log.Warn(h.Path, "queue", "clear held: "+err.Error())
-		}
-		p.admit(h.Job)
+		p.startLocked(h.Job)
 	}
 }
 
@@ -265,39 +268,56 @@ func (p *Pipeline) Enqueue(job Job) {
 }
 
 func (p *Pipeline) admit(job Job) {
-	// ZIP unpack does not need Zotero or AI; extracted documents still do.
+	p.pendingMu.Lock()
+	defer p.pendingMu.Unlock()
+	if _, busy := p.active[job.Path]; busy {
+		p.active[job.Path] = true
+		return
+	}
+	if _, held := p.pending[job.Path]; held {
+		return
+	}
+	limit := p.maxQueue()
+	reason := p.waitReason(job, p.getCfg())
+	if reason != "" || len(p.active) >= limit {
+		if len(p.pending) >= limit {
+			p.Log.Error(job.Path, "queue", "held full; skipped")
+			return
+		}
+		if reason == "" {
+			reason = holdRetry
+		}
+		p.holdLocked(job, reason, time.Time{})
+		return
+	}
 	if !filter.IsZip(job.Path) {
-		if !p.ZoteroOK() {
-			p.hold(job, holdZotero, time.Time{})
-			return
-		}
-		if len(p.getCfg().AI.ActiveProfiles()) == 0 {
-			p.hold(job, holdAI, time.Time{})
-			return
-		}
+		// A restart during stabilization or AI processing must not lose a document.
+		p.persistJob(job, holdRetry, time.Time{})
 	}
-	if _, busy := p.working.Load(job.Path); busy {
-		return
-	}
-	if _, busy := p.batching.Load(job.Path); busy {
-		return
-	}
-	if _, loaded := p.stabilizing.LoadOrStore(job.Path, struct{}{}); loaded {
-		return
-	}
-	p.unhold(job.Path)
-	if p.activeCount() > p.maxQueue() {
-		p.stabilizing.Delete(job.Path)
-		p.hold(job, holdRetry, time.Now().Add(stableRetryDelay))
-		p.Log.Warn(job.Path, "queue", "over capacity; deferred")
-		return
-	}
+	p.startLocked(job)
+}
+
+func (p *Pipeline) startLocked(job Job) {
+	p.active[job.Path] = false
 	p.Log.Info(job.Path, "queue", "stabilizing")
 	go p.stabilize(job)
 }
 
+func (p *Pipeline) finish(job Job) {
+	p.pendingMu.Lock()
+	defer p.pendingMu.Unlock()
+	changed := p.active[job.Path]
+	delete(p.active, job.Path)
+	if _, held := p.pending[job.Path]; !held {
+		if changed {
+			p.holdLocked(job, holdRetry, time.Time{})
+		} else {
+			p.clearHeldLocked(job.Path)
+		}
+	}
+}
+
 func (p *Pipeline) stabilize(job Job) {
-	defer p.stabilizing.Delete(job.Path)
 	cfg := p.getCfg()
 	err := stable.WaitReady(job.Path, stable.Options{
 		Wait:      time.Duration(cfg.System.StableWaitMs) * time.Millisecond,
@@ -310,35 +330,28 @@ func (p *Pipeline) stabilize(job Job) {
 		if errors.Is(err, stable.ErrTimeout) {
 			p.hold(job, holdRetry, time.Now().Add(stableRetryDelay))
 		}
+		p.finish(job)
 		return
 	}
-	p.submitReady(job)
-}
-
-func (p *Pipeline) submitReady(job Job) {
-	if _, loaded := p.working.LoadOrStore(job.Path, struct{}{}); loaded {
-		return
-	}
-	select {
-	case p.ready <- job:
-		p.Log.Info(job.Path, "queue", "ready")
-	default:
-		p.working.Delete(job.Path)
-		p.hold(job, holdRetry, time.Now().Add(stableRetryDelay))
-		p.Log.Warn(job.Path, "queue", "ready full; deferred")
-	}
+	// Writes observed while waiting have already been accounted for by WaitReady.
+	p.pendingMu.Lock()
+	p.active[job.Path] = false
+	p.pendingMu.Unlock()
+	p.Log.Info(job.Path, "queue", "ready")
+	p.ready <- job
 }
 
 func (p *Pipeline) loop() {
 	for job := range p.ready {
 		p.workers <- struct{}{}
-		go func(j Job) {
-			defer func() {
-				<-p.workers
-				p.working.Delete(j.Path)
-			}()
-			p.process(j)
-		}(job)
+		go func() {
+			defer func() { <-p.workers }()
+			if item := p.process(job); item != nil {
+				p.batchOffer(*item)
+			} else {
+				p.finish(job)
+			}
+		}()
 	}
 }
 
@@ -374,27 +387,19 @@ func (p *Pipeline) probeLoop() {
 	}
 }
 
-func (p *Pipeline) process(job Job) {
+func (p *Pipeline) process(job Job) (result *prepared) {
 	cfg := p.getCfg()
 	path := job.Path
+	if keep, enabled := p.refreshJob(&job, cfg); !enabled {
+		if keep {
+			p.hold(job, holdRetry, time.Time{})
+		}
+		return nil
+	}
 	p.Log.Info(path, "start", "begin")
 
 	if filter.IsZip(path) {
 		p.processZip(job)
-		return
-	}
-
-	if !p.ZoteroOK() {
-		if _, err := p.Zotero.Probe(); err != nil {
-			p.setZoteroOK(false)
-			p.hold(job, holdZotero, time.Time{})
-			return
-		}
-		p.setZoteroOK(true)
-	}
-	if len(cfg.AI.ActiveProfiles()) == 0 {
-		p.Log.Warn(path, "ai", "configure an enabled AI model and API key; file held")
-		p.hold(job, holdAI, time.Time{})
 		return
 	}
 
@@ -454,10 +459,10 @@ func (p *Pipeline) process(job Job) {
 
 	// Hand off to the multi-file AI window so siblings can be attributed together.
 	// The process worker is released while the quiet window / batch AI runs.
-	p.batchOffer(prepared{
+	return &prepared{
 		Job: job, ServerID: serverID, Hash: hash,
 		Text: ex.Text, Title: ex.Title, Subject: ex.Subject,
-	})
+	}
 }
 
 func (p *Pipeline) processZip(job Job) {
@@ -469,19 +474,57 @@ func (p *Pipeline) processZip(job Job) {
 	written, err := unzip.Extract(path, dest)
 	if err != nil {
 		p.Log.Error(path, "unzip", err.Error())
-		return
 	}
 	var ignore []string
 	if wd, ok := config.FindWatchDir(p.getCfg().WatchDirs, job.WatchDir); ok {
 		ignore = wd.IgnoreNames
 	}
 	var queued int
+	skipped := map[string]int{}
 	for _, out := range written {
 		if !filter.ShouldProcess(out, ignore) {
+			ext := strings.ToLower(filepath.Ext(out))
+			if ext == "" {
+				ext = "(none)"
+			}
+			skipped[ext]++
 			continue
 		}
 		p.Enqueue(Job{Path: out, WatchDir: job.WatchDir, CollectionID: job.CollectionID})
 		queued++
 	}
+	if queued == 0 && len(written) > 0 {
+		p.Log.Warn(path, "unzip", fmt.Sprintf("files=%d queued=0 skipped=%v (need PDF/DOCX) dest=%s", len(written), skipped, dest))
+		return
+	}
 	p.Log.Infof(path, "unzip", "files=%d queued=%d dest=%s", len(written), queued, dest)
+}
+
+// transientNetError is true for timeouts / TLS / connection drops that deserve a short hold-and-retry.
+func transientNetError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"timeout", "tls", "connection refused", "connection reset",
+		"connection abort", "i/o timeout", "temporary failure",
+		"network is unreachable", "wsarecv", "wsasend", "eof",
+	} {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func retryDelayFor(err error) time.Duration {
+	if transientNetError(err) {
+		return netRetryDelay
+	}
+	return aiRetryDelay
 }

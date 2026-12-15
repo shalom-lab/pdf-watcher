@@ -90,3 +90,10 @@ func TestLegacyShortStableWaitIsRaisedToOneMinute(t *testing.T) {
 		t.Fatalf("explicit log retention setting was lost: %+v %v", keepAll.System, err)
 	}
 }
+func TestInvalidPDFRangeCannotEnableFullUpload(t *testing.T) {
+	for _, value := range []string{"-1", "51"} {
+		if _, err := parseConfig([]byte("system:\n  pdfUploadPages: " + value + "\n")); err == nil {
+			t.Fatalf("accepted invalid range %s", value)
+		}
+	}
+}

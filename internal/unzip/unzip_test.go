@@ -24,8 +24,8 @@ func TestExtractWritesDocumentsAndSkipsJunk(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]bool{
-		filepath.Join(dest, "paper.pdf"):                 true,
-		filepath.Join(dest, "notes", "readme.docx"):      true,
+		filepath.Join(dest, "paper.pdf"):                       true,
+		filepath.Join(dest, "notes", "readme.docx"):            true,
 		filepath.Join(dest, "nested", "sub", "supplement.pdf"): true,
 	}
 	if len(written) != len(want) {
@@ -61,6 +61,25 @@ func TestExtractRejectsZipSlip(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "escape.pdf")); !os.IsNotExist(err) {
 		t.Fatal("zip-slip file should not exist outside dest")
+	}
+}
+
+func TestExtractPreservesExistingFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bundle.zip")
+	writeZip(t, path, map[string]string{"paper.pdf": "new", "second.pdf": "other"})
+	existing := filepath.Join(dir, "paper.pdf")
+	if err := os.WriteFile(existing, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	files, err := Extract(path, dir)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("extracted %v, err=%v", files, err)
+	}
+	for name, want := range map[string]string{"paper.pdf": "original", "paper (2).pdf": "new", "second.pdf": "other"} {
+		if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != want {
+			t.Errorf("%s: got %q, err=%v", name, got, err)
+		}
 	}
 }
 

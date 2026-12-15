@@ -29,8 +29,7 @@ type Client struct {
 	mu        sync.Mutex
 	collCache map[string]string // "pdf-watcher/folder" -> collection key
 
-	OnPersistAuth func(serverID, apiKey string) // remember:true
-	OnClearKey    func()
+	OnPersistAuth func(endpoint, serverID, apiKey string)
 }
 
 type AuthResult struct {
@@ -52,7 +51,9 @@ func (e *WriteError) Error() string {
 func New(baseURL string) *Client {
 	return &Client{
 		BaseURL: strings.TrimRight(baseURL, "/"),
-		HTTP:    &http.Client{Timeout: 120 * time.Second},
+		HTTP: &http.Client{Timeout: 120 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
 	}
 }
 
@@ -66,6 +67,15 @@ func (c *Client) ApplyEndpoint(baseURL, serverID, apiKey string) {
 	c.collCache = nil
 }
 
+// Connected pins non-review operations to one endpoint as well.
+func (c *Client) Connected() (*Client, error) {
+	id, err := c.Probe()
+	if err != nil {
+		return nil, err
+	}
+	return c.ForServer(id)
+}
+
 // ForServer keeps the library header fixed while a confirmed import is in progress.
 func (c *Client) ForServer(id string) (*Client, error) {
 	c.mu.Lock()
@@ -75,14 +85,16 @@ func (c *Client) ForServer(id string) (*Client, error) {
 	}
 	scoped := New(c.BaseURL)
 	scoped.ServerID, scoped.APIKey, scoped.HTTP = id, c.APIKey, c.HTTP
-	scoped.OnPersistAuth = func(server, key string) {
+	scoped.OnPersistAuth = func(endpoint, server, key string) {
 		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.ServerID == server {
-			c.APIKey = key
-			if c.OnPersistAuth != nil {
-				c.OnPersistAuth(server, key)
-			}
+		if c.BaseURL != endpoint || c.ServerID != server {
+			c.mu.Unlock()
+			return
+		}
+		c.APIKey = key
+		c.mu.Unlock()
+		if c.OnPersistAuth != nil {
+			c.OnPersistAuth(endpoint, server, key)
 		}
 	}
 	return scoped, nil
@@ -90,13 +102,12 @@ func (c *Client) ForServer(id string) (*Client, error) {
 
 func (c *Client) Probe() (serverID string, err error) {
 	// Short timeout: status checks must fail fast when Zotero has quit.
-	httpClient := c.HTTP
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 3 * time.Second}
-	} else {
-		httpClient = &http.Client{Timeout: 3 * time.Second, Transport: httpClient.Transport}
-	}
-	req, err := http.NewRequest(http.MethodGet, c.BaseURL+"/", nil)
+	c.mu.Lock()
+	endpoint := c.BaseURL
+	c.mu.Unlock()
+	httpClient := *c.HTTP
+	httpClient.Timeout = 3 * time.Second
+	req, err := http.NewRequest(http.MethodGet, endpoint+"/", nil)
 	if err != nil {
 		return "", err
 	}
@@ -109,7 +120,7 @@ func (c *Client) Probe() (serverID string, err error) {
 	if resp.StatusCode == 403 {
 		return "", fmt.Errorf("local API disabled (403)")
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
 		return "", fmt.Errorf("probe %d: %s", resp.StatusCode, string(b))
 	}
@@ -118,15 +129,20 @@ func (c *Client) Probe() (serverID string, err error) {
 		return "", fmt.Errorf("missing Zotero-Server-ID")
 	}
 	c.mu.Lock()
-	if c.ServerID != "" && c.ServerID != sid {
+	if c.BaseURL != endpoint {
+		c.mu.Unlock()
+		return "", fmt.Errorf("Zotero endpoint changed during probe")
+	}
+	changed := c.ServerID != "" && c.ServerID != sid
+	if changed {
 		c.APIKey = ""
 		c.collCache = nil
-		if c.OnClearKey != nil {
-			c.OnClearKey()
-		}
 	}
 	c.ServerID = sid
 	c.mu.Unlock()
+	if changed && c.OnPersistAuth != nil {
+		c.OnPersistAuth(endpoint, sid, "")
+	}
 	return sid, nil
 }
 
@@ -139,9 +155,6 @@ func (c *Client) EnsureAuth() error {
 		if _, err := c.Probe(); err != nil {
 			return err
 		}
-		c.mu.Lock()
-		sid = c.ServerID
-		c.mu.Unlock()
 	}
 	if key != "" {
 		return nil
@@ -171,8 +184,6 @@ func (c *Client) Authorize() error {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode == 403 {
-		var d AuthResult
-		_ = json.Unmarshal(raw, &d)
 		return &WriteError{Status: 403, Body: string(raw), Denied: true}
 	}
 	if resp.StatusCode == 429 {
@@ -192,7 +203,7 @@ func (c *Client) Authorize() error {
 	c.APIKey = ar.Key
 	c.mu.Unlock()
 	if c.OnPersistAuth != nil {
-		c.OnPersistAuth(sid, ar.Key)
+		c.OnPersistAuth(c.BaseURL, sid, ar.Key)
 	}
 	return nil
 }
@@ -242,13 +253,6 @@ func (c *Client) doWrite(req *http.Request) (*http.Response, error) {
 		return c.HTTP.Do(req)
 	}
 	return resp, nil
-}
-
-type itemWriteResp []struct {
-	Successful map[string]struct {
-		Key string `json:"key"`
-	} `json:"successful"`
-	Failed map[string]any `json:"failed"`
 }
 
 func (c *Client) CreateParent(key string, rec meta.Record, collectionID string) (string, error) {
@@ -336,10 +340,6 @@ func contentType(p string) string {
 	return "application/octet-stream"
 }
 
-func (c *Client) postItems(items []map[string]any) (string, error) {
-	return c.postItemsRaw(items)
-}
-
 func (c *Client) postItemsRaw(item any) (string, error) {
 	raw, err := json.Marshal([]any{item})
 	if err != nil {
@@ -418,9 +418,6 @@ func (c *Client) UploadFile(attachmentKey, filePath, expectedHash string) error 
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode == 404 {
-		return &WriteError{Status: 404, Body: string(body)}
-	}
 	if resp.StatusCode >= 400 {
 		return &WriteError{Status: resp.StatusCode, Body: string(body)}
 	}
@@ -438,17 +435,16 @@ func (c *Client) UploadFile(attachmentKey, filePath, expectedHash string) error 
 	if auth.Exists == 1 {
 		return nil
 	}
-	uploadURL := auth.URL
-	if strings.HasPrefix(uploadURL, "/") {
-		u, _ := url.Parse(c.BaseURL)
-		uploadURL = u.Scheme + "://" + u.Host + auth.URL
+	base, err := url.Parse(c.BaseURL)
+	if err != nil {
+		return err
 	}
-	// Web/Local API: POST prefix + bytes + suffix; Content-Type from auth (local prefix/suffix usually empty).
-	payload := make([]byte, 0, len(auth.Prefix)+len(data)+len(auth.Suffix))
-	payload = append(payload, []byte(auth.Prefix)...)
-	payload = append(payload, data...)
-	payload = append(payload, []byte(auth.Suffix)...)
-	upReq, err := http.NewRequest(http.MethodPost, uploadURL, bytes.NewReader(payload))
+	target, err := base.Parse(auth.URL)
+	if err != nil || auth.URL == "" || target.User != nil || target.Scheme != base.Scheme || !strings.EqualFold(target.Host, base.Host) {
+		return fmt.Errorf("invalid local Zotero upload URL")
+	}
+	payload := io.MultiReader(strings.NewReader(auth.Prefix), bytes.NewReader(data), strings.NewReader(auth.Suffix))
+	upReq, err := http.NewRequest(http.MethodPost, target.String(), payload)
 	if err != nil {
 		return err
 	}
@@ -457,7 +453,7 @@ func (c *Client) UploadFile(attachmentKey, filePath, expectedHash string) error 
 		ct = "application/octet-stream"
 	}
 	upReq.Header.Set("Content-Type", ct)
-	upReq.ContentLength = int64(len(payload))
+	upReq.ContentLength = int64(len(auth.Prefix)) + int64(len(data)) + int64(len(auth.Suffix))
 	c.setUA(upReq)
 	upResp, err := c.HTTP.Do(upReq)
 	if err != nil {
@@ -487,43 +483,6 @@ func (c *Client) UploadFile(attachmentKey, filePath, expectedHash string) error 
 		return &WriteError{Status: regResp.StatusCode, Body: string(regBody)}
 	}
 	return nil
-}
-
-func (c *Client) DeleteItem(key string) error {
-	if key == "" {
-		return nil
-	}
-	if err := c.EnsureAuth(); err != nil {
-		return err
-	}
-	req, err := http.NewRequest(http.MethodDelete, c.BaseURL+"/users/0/items/"+key, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.doWrite(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode >= 400 && resp.StatusCode != 404 {
-		return fmt.Errorf("delete item %s: %d", key, resp.StatusCode)
-	}
-	return nil
-}
-
-func (c *Client) ListCollections() ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, c.BaseURL+"/users/0/collections", nil)
-	if err != nil {
-		return nil, err
-	}
-	c.setCommonHeaders(req, false)
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
 }
 
 func FileMD5(path string) (string, error) {

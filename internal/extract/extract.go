@@ -3,6 +3,7 @@ package extract
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"os"
@@ -122,51 +123,64 @@ func fromDOCX(path string) Result {
 		return Result{Reason: err.Error()}
 	}
 	defer zr.Close()
-	var xmlData []byte
 	for _, zf := range zr.File {
-		if zf.Name == "word/document.xml" {
-			rc, err := zf.Open()
-			if err != nil {
-				return Result{Reason: err.Error()}
-			}
-			xmlData, err = io.ReadAll(rc)
-			rc.Close()
-			if err != nil {
-				return Result{Reason: err.Error()}
-			}
+		if zf.Name != "word/document.xml" {
+			continue
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return Result{Reason: err.Error()}
+		}
+		defer rc.Close()
+		text, err := docxText(rc)
+		if err != nil {
+			return Result{Reason: err.Error()}
+		}
+		if text == "" {
+			return Result{Reason: "docx empty text"}
+		}
+		return Result{Text: text}
+	}
+	return Result{Reason: "missing document.xml"}
+}
+
+// Word can split one word across multiple formatted runs. Only visible
+// text belongs in the excerpt, with spaces at paragraph and tab boundaries.
+func docxText(r io.Reader) (string, error) {
+	decoder := xml.NewDecoder(r)
+	var b strings.Builder
+	remaining := maxDOCXRunes
+	inText := false
+	for remaining > 0 {
+		tok, err := decoder.Token()
+		if err == io.EOF {
 			break
 		}
-	}
-	if xmlData == nil {
-		return Result{Reason: "missing document.xml"}
-	}
-	text := stripXMLText(string(xmlData))
-	text = truncateRunes(text, maxDOCXRunes)
-	if strings.TrimSpace(text) == "" {
-		return Result{Reason: "docx empty text"}
-	}
-	return Result{Text: text}
-}
-
-func stripXMLText(s string) string {
-	var b strings.Builder
-	inTag := false
-	for _, r := range s {
-		switch {
-		case r == '<':
-			inTag = true
-		case r == '>':
-			inTag = false
-			b.WriteByte(' ')
-		case !inTag:
-			b.WriteRune(r)
+		if err != nil {
+			return "", err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "t":
+				inText = true
+			case "p", "tab", "br", "cr":
+				b.WriteByte(' ')
+				remaining--
+			}
+		case xml.EndElement:
+			if t.Name.Local == "t" {
+				inText = false
+			}
+		case xml.CharData:
+			if inText {
+				part := truncateRunes(string(t), remaining)
+				b.WriteString(part)
+				remaining -= utf8.RuneCountInString(part)
+			}
 		}
 	}
-	return collapseSpace(b.String())
-}
-
-func collapseSpace(s string) string {
-	return strings.Join(strings.Fields(s), " ")
+	return strings.Join(strings.Fields(b.String()), " "), nil
 }
 
 func truncateRunes(s string, n int) string {

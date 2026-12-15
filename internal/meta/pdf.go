@@ -18,6 +18,11 @@ import (
 // Both providers accept a file_id in Responses. DeepSeek parses the PDF during
 // upload and requires purpose before file. Keep the document itself on disk.
 func (c *OpenAIClient) uploadPDF(path string) (string, error) {
+	path, cleanup, err := preparePDF(path, c.PDFPages)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
 	purpose := "user_data"
 	maxBytes := int64(50_000_000 - 1)
 	if c.APIURL == responses.DeepSeek {

@@ -54,31 +54,23 @@ func Run() error {
 	}
 	idx, err := index.Open(cfg.IndexPath())
 	if err != nil {
+		_ = log.Close()
 		return err
 	}
 
 	i18n.ApplyConfigOrSystem(cfg.Get().UI.Language, win.SystemUILang())
 
-	zc := zotero.New(cfg.Get().Zotero.LocalAPIURL)
-	activeURL := cfg.Get().Zotero.LocalAPIURL
-	zc.ServerID = cfg.Get().Zotero.ServerID
-	zc.APIKey = cfg.Get().Zotero.APIKey
-	zc.OnPersistAuth = func(serverID, apiKey string) {
-		_ = cfg.Update(func(c *config.Config) {
-			if c.Zotero.LocalAPIURL != activeURL {
-				return
+	active := cfg.Get().Zotero
+	zc := zotero.New(active.LocalAPIURL)
+	zc.ApplyEndpoint(active.LocalAPIURL, active.ServerID, active.APIKey)
+	zc.OnPersistAuth = func(endpoint, serverID, apiKey string) {
+		if err := cfg.Update(func(c *config.Config) {
+			if strings.TrimRight(c.Zotero.LocalAPIURL, "/") == endpoint {
+				c.Zotero.ServerID, c.Zotero.APIKey = serverID, apiKey
 			}
-			c.Zotero.ServerID = serverID
-			c.Zotero.APIKey = apiKey
-		})
-	}
-	zc.OnClearKey = func() {
-		_ = cfg.Update(func(c *config.Config) {
-			if c.Zotero.LocalAPIURL != activeURL {
-				return
-			}
-			c.Zotero.APIKey = ""
-		})
+		}); err != nil {
+			log.Warn("-", "zotero", "save authorization: "+err.Error())
+		}
 	}
 
 	a := &App{cfg: cfg, log: log, idx: idx, zc: zc, exePath: exe}
@@ -104,14 +96,14 @@ func Run() error {
 	a.pipe = pipe
 	a.watch = NewWatcherHub(log, pipe)
 
-	cfg.OnChange(func(c config.Config) {
-		if c.Zotero.LocalAPIURL != activeURL {
-			activeURL = c.Zotero.LocalAPIURL
+	var applyMu sync.Mutex
+	cfg.OnChange(func(config.Config) {
+		applyMu.Lock()
+		defer applyMu.Unlock()
+		c := cfg.Get()
+		if c.Zotero != active {
 			zc.ApplyEndpoint(c.Zotero.LocalAPIURL, c.Zotero.ServerID, c.Zotero.APIKey)
-			a.log.Info("-", "zotero", "local API URL updated")
-		} else {
-			zc.ServerID = c.Zotero.ServerID
-			zc.APIKey = c.Zotero.APIKey
+			active = c.Zotero
 		}
 		idx.SetRetentionDays(c.Index.RetentionDays)
 		if err := log.SetRetentionDays(c.System.LogRetentionDays); err != nil {
@@ -140,27 +132,6 @@ func (a *App) syncAutoStart(enabled bool) {
 			a.log.Warn("-", "autostart", err.Error())
 		}
 	}
-}
-
-func (a *App) toggleAutoStart() {
-	next := !win.AutoStartEnabledReg(config.AppName)
-	if err := win.SetAutoStartReg(config.AppName, a.exePath, next); err != nil {
-		a.log.Error("-", "autostart", err.Error())
-		a.notifyStatus("pdf-watcher", i18n.T("action.autostartFailed"))
-		return
-	}
-	if err := a.cfg.Update(func(c *config.Config) { c.System.AutoStart = next }); err != nil {
-		_ = win.SetAutoStartReg(config.AppName, a.exePath, !next)
-		a.log.Error("-", "autostart", err.Error())
-		a.notifyStatus("pdf-watcher", i18n.T("action.autostartFailed"))
-		return
-	}
-	a.rebuildMenu()
-	key := "action.autostartOff"
-	if next {
-		key = "action.autostartOn"
-	}
-	a.notifyStatus("pdf-watcher", i18n.T(key))
 }
 
 func (a *App) onReady() {
@@ -406,16 +377,6 @@ func (a *App) showReview(r index.Review) {
 	}
 }
 
-func (a *App) setLang(lang string) {
-	if err := a.cfg.Update(func(c *config.Config) { c.UI.Language = lang }); err != nil {
-		a.log.Error("-", "language", err.Error())
-		a.notifyStatus("pdf-watcher", i18n.T("action.changeFailed"))
-		return
-	}
-	i18n.Set(lang)
-	a.rebuildMenu()
-}
-
 // openGuide writes embedded READMEs to APPDATA and opens one in Notepad.
 // which: "zh" or "en"
 func (a *App) openGuide(which string) {
@@ -465,11 +426,19 @@ func (a *App) reconcileCollections() error {
 }
 
 func (a *App) renameCollections(renames []config.CollRename) {
+	if len(renames) == 0 {
+		return
+	}
+	client, err := a.zc.Connected()
+	if err != nil {
+		a.log.Warn("-", "collection_rename", err.Error())
+		return
+	}
 	for _, r := range renames {
 		if r.CollectionID == "" || r.NewName == "" {
 			continue
 		}
-		if err := a.zc.RenameCollection(r.CollectionID, r.NewName); err != nil {
+		if err := client.RenameCollection(r.CollectionID, r.NewName); err != nil {
 			a.log.Warn("-", "collection_rename", err.Error())
 		} else {
 			a.log.Infof("-", "collection_rename", "id=%s name=%s", r.CollectionID, r.NewName)
@@ -574,11 +543,12 @@ func (a *App) exportCollectionsCSV() {
 		a.log.Error("-", "collections", err.Error())
 		a.notifyStatus("pdf-watcher", i18n.T("action.exportFailed"))
 	}
-	if _, err := a.zc.Probe(); err != nil {
+	client, err := a.zc.Connected()
+	if err != nil {
 		fail(fmt.Errorf("Zotero unavailable: %w", err))
 		return
 	}
-	cols, err := a.zc.ListCollectionsParsed()
+	cols, err := client.ListCollectionsParsed()
 	if err != nil {
 		fail(err)
 		return
@@ -665,7 +635,11 @@ func (a *App) watchConfigFile() {
 			if strings.EqualFold(filepath.Clean(ev.Name), filepath.Clean(a.cfg.Path())) {
 				deb()
 			}
-		case <-w.Errors:
+		case err, ok := <-w.Errors:
+			if !ok {
+				return
+			}
+			a.log.Warn(a.cfg.Path(), "config", err.Error())
 		}
 	}
 }

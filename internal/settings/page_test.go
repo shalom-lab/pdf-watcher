@@ -59,6 +59,7 @@ func TestSettingsProtectSecretsAndSwitchProvider(t *testing.T) {
 	f.WatchDirs[0].IgnoreNames = []string{"Drafts"}
 	f.WatchDirs[0].CollectionID = "FORGED"
 	f.System.StableWaitMs = 60000
+	f.System.PDFUploadPages = 3
 	f.System.LogRetentionDays = 7
 	f.Index.RetentionDays = 300
 	f.PubMed.Tool = "paper-test"
@@ -73,6 +74,9 @@ func TestSettingsProtectSecretsAndSwitchProvider(t *testing.T) {
 		t.Fatal("incorrect key handling")
 	}
 	c := cfg.Get()
+	if c.System.PDFUploadPages != 3 {
+		t.Fatal("custom upload range lost")
+	}
 	if c.WatchDirs[0].CollectionID != "ORIGINAL" || c.WatchDirs[0].IgnoreNames[0] != "Drafts" || c.System.StableWaitMs != 60000 || c.System.LogRetentionDays != 7 || c.Index.RetentionDays != 300 || c.PubMed.Tool != "paper-test" {
 		t.Fatal("incorrect YAML settings")
 	}

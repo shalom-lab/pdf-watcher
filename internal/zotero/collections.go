@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -65,29 +66,52 @@ func (c *Client) CollectionPath(ctx context.Context, key string) (string, error)
 }
 
 func (c *Client) ListCollectionsParsed() ([]Collection, error) {
-	raw, err := c.ListCollections()
-	if err != nil {
-		return nil, err
-	}
-	var items []struct {
-		Key  string `json:"key"`
-		Data struct {
-			Name             string `json:"name"`
-			ParentCollection any    `json:"parentCollection"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &items); err != nil {
-		return nil, err
-	}
-	out := make([]Collection, 0, len(items))
-	for _, it := range items {
-		parent := ""
-		if s, ok := it.Data.ParentCollection.(string); ok {
-			parent = s
+	var out []Collection
+	seen := make(map[string]bool)
+	const limit = 100
+	for {
+		addr := fmt.Sprintf("%s/users/0/collections?start=%d&limit=%d", c.BaseURL, len(out), limit)
+		req, err := http.NewRequest(http.MethodGet, addr, nil)
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, Collection{Key: it.Key, Name: it.Data.Name, Parent: parent})
+		c.setCommonHeaders(req, false)
+		resp, err := c.HTTP.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if sid := resp.Header.Get("Zotero-Server-ID"); resp.StatusCode != 200 || (sid != "" && sid != c.ServerID) {
+			resp.Body.Close()
+			return nil, fmt.Errorf("cannot list collections (HTTP %d)", resp.StatusCode)
+		}
+		var items []struct {
+			Key  string `json:"key"`
+			Data struct {
+				Name             string `json:"name"`
+				ParentCollection any    `json:"parentCollection"`
+			} `json:"data"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&items)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if len(items) == 0 {
+			return out, nil
+		}
+		for _, it := range items {
+			if it.Key == "" || seen[it.Key] {
+				return nil, fmt.Errorf("missing or repeated Zotero collection key")
+			}
+			seen[it.Key] = true
+			parent, _ := it.Data.ParentCollection.(string)
+			out = append(out, Collection{Key: it.Key, Name: it.Data.Name, Parent: parent})
+		}
+		total, err := strconv.Atoi(resp.Header.Get("Total-Results"))
+		if (err == nil && len(out) >= total) || (err != nil && len(items) < limit) {
+			return out, nil
+		}
 	}
-	return out, nil
 }
 
 func (c *Client) CreateCollection(name, parentKey string) (string, error) {
@@ -215,13 +239,6 @@ func (c *Client) EnsureChildCollection(leafName string) (string, error) {
 		rootKey, err = c.CreateCollection(RootCollectionName, "")
 		if err != nil {
 			return "", err
-		}
-		cols, _ = c.ListCollectionsParsed()
-		for _, col := range cols {
-			if col.Parent == "" && col.Name == RootCollectionName {
-				rootKey = col.Key
-				break
-			}
 		}
 	}
 	childKey := ""

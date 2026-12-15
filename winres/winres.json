@@ -11,7 +11,7 @@
       "0409": {
         "identity": {
           "name": "pdf-watcher",
-          "version": "0.3.0"
+          "version": "0.5.0"
         },
         "description": "Watch folders and import verified papers into Zotero",
         "minimum-os": "win7",
@@ -35,15 +35,15 @@
     "#1": {
       "0000": {
         "fixed": {
-          "file_version": "0.3.0.0",
-          "product_version": "0.3.0.0"
+          "file_version": "0.5.0.0",
+          "product_version": "0.5.0.0"
         },
         "info": {
           "0409": {
             "FileDescription": "pdf-watcher",
             "ProductName": "pdf-watcher",
-            "ProductVersion": "0.3.0",
-            "FileVersion": "0.3.0",
+            "ProductVersion": "0.5.0",
+            "FileVersion": "0.5.0",
             "OriginalFilename": "pdf-watcher.exe",
             "LegalCopyright": "shalom-lab"
           }

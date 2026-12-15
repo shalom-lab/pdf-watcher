@@ -42,24 +42,17 @@ func TestProcessZipQueuesExtractedDocuments(t *testing.T) {
 		"skip.txt":      "ignore",
 	})
 
-	seen := make(chan string, 4)
-	go func() {
-		for job := range pipe.ready {
-			seen <- job.Path
-			pipe.working.Delete(job.Path)
-		}
-	}()
-
 	pipe.processZip(Job{Path: zipPath, WatchDir: dir})
 
 	want := map[string]bool{
-		filepath.Join(dir, "a.pdf"):               true,
-		filepath.Join(dir, "nested", "b.docx"):    true,
+		filepath.Join(dir, "a.pdf"):            true,
+		filepath.Join(dir, "nested", "b.docx"): true,
 	}
 	deadline := time.After(3 * time.Second)
 	for len(want) > 0 {
 		select {
-		case path := <-seen:
+		case job := <-pipe.ready:
+			path := job.Path
 			if !want[path] {
 				t.Fatalf("unexpected queued path %s", path)
 			}

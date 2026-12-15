@@ -5,17 +5,19 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"pdf-watcher/internal/extract"
 )
 
 const (
-	batchAttrPrompt = `你将收到同一批文献文件的完整 PDF（或文本）。先只做归属，不要编造检索链接。
+	batchAttrPrompt = `你将收到同一批文献文件的PDF（可能仅含前几页）或文本。先只做归属，不要编造检索链接。
 为每个 FILE_ID 判断 role：main（正文）、supplement（补充材料/附录/SI/mmc/ESM）、unknown。
 把属于同一篇论文的文件分到同一 group（短字符串即可）。supplement 可填 parentId 指向同组 main 的 FILE_ID。
 可参考 knownEntries 中本程序已核验入库的准确题录（DOI/PMID/标题），但不要输出未在文件或 knownEntries 中出现的标识符。
 仅返回 JSON：{"files":[{"id":"f1","role":"main","group":"g1","confidence":"high","parentId":""}]}
 confidence 取 high|medium|low。找不到就 unknown，group 可自拟。`
 
-	batchCatalogPrompt = `你将收到同一归属组内的完整 PDF（或文本），以及 knownEntries（已核验准确题录）与 attributions（上一轮归属）。
+	batchCatalogPrompt = `你将收到同一归属组内的PDF（可能仅含前几页）或文本，以及 knownEntries（已核验准确题录）与 attributions（上一轮归属）。
 请为组内每个 FILE_ID 抽出所属主论文的 title、firstAuthorLastName、DOI、PMID、PMCID。
 main 填该正文自身；supplement 填其父篇主论文（不是补充材料自己的小标题）。
 优先使用文件内信息与 knownEntries；忽略参考文献列表里的其它论文。不要编造 PMID/DOI。
@@ -64,11 +66,6 @@ type searchHintsFile struct {
 // then Crossref/PubMed corroboration. A one-file batch skips the AI attribution round and
 // uses local filename roles so solo and multi-file paths share the same verify core.
 func (r *Resolver) Identify(files []BatchFile, known []KnownEntry) ([]BatchResult, error) {
-	return r.ResolveBatch(files, known)
-}
-
-// ResolveBatch is Identify. Prefer Identify at new call sites.
-func (r *Resolver) ResolveBatch(files []BatchFile, known []KnownEntry) ([]BatchResult, error) {
 	if len(files) == 0 {
 		return nil, nil
 	}
@@ -101,9 +98,7 @@ func (r *Resolver) ResolveBatch(files []BatchFile, known []KnownEntry) ([]BatchR
 	attrs = normalizeAttributions(files, attrs)
 
 	groups := map[string][]FileAttribution{}
-	attrByID := map[string]FileAttribution{}
 	for _, a := range attrs {
-		attrByID[a.ID] = a
 		groups[a.Group] = append(groups[a.Group], a)
 	}
 
@@ -116,40 +111,51 @@ func (r *Resolver) ResolveBatch(files []BatchFile, known []KnownEntry) ([]BatchR
 				batch = append(batch, f)
 			}
 		}
-		var hints []searchHintsFile
-		catalogOK := false
+		hintByID := make(map[string]searchHints)
+		var received bool
 		for _, model := range r.Models {
-			hints, lastErr = model.catalogBatch(batch, members, known)
-			if lastErr == nil {
-				catalogOK = true
+			hints, err := model.catalogBatch(batch, members, known)
+			if err != nil {
+				lastErr = err
+				if r.OnModelError != nil {
+					r.OnModelError(model.Model, err)
+				}
+				continue
+			}
+			received = true
+			for _, h := range hints {
+				if _, exists := hintByID[h.ID]; !exists && (usefulTitle(h.Title) || h.parentIdentifiers() != (IDs{})) {
+					hintByID[h.ID] = h.searchHints
+				}
+			}
+			if allIdentified(members, hintByID) {
 				break
 			}
-			if r.OnModelError != nil {
-				r.OnModelError(model.Model, lastErr)
-			}
 		}
-		if !catalogOK {
-			if lastErr == nil {
-				lastErr = fmt.Errorf("catalogue hints failed for group %s", groupID)
-			}
+		if !received {
 			return nil, lastErr
-		}
-		hintByID := map[string]searchHints{}
-		for _, h := range hints {
-			hintByID[h.ID] = h.searchHints
 		}
 		for _, a := range members {
 			f := byID[a.ID]
 			rec := r.recordFromHints(f, a, hintByID[a.ID])
 			out = append(out, BatchResult{
 				Path: f.Path, Role: a.Role, Group: a.Group,
-				Supplement: a.Role == "supplement" || IsSupplement(f.Path),
+				Supplement:   a.Role == "supplement" || IsSupplement(f.Path),
 				LookupFamily: FileFamilyKey(f.Path),
 				Record:       rec,
 			})
 		}
 	}
 	return out, nil
+}
+
+func allIdentified(members []FileAttribution, hints map[string]searchHints) bool {
+	for _, m := range members {
+		if _, ok := hints[m.ID]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func localAttributions(files []BatchFile) []FileAttribution {
@@ -166,18 +172,19 @@ func localAttributions(files []BatchFile) []FileAttribution {
 
 // recordFromHints turns model/path cues into a catalogue-backed or placeholder Record.
 func (r *Resolver) recordFromHints(f BatchFile, attr FileAttribution, hints searchHints) Record {
-	supplement := attr.Role == "supplement" || IsSupplement(f.Path)
+	if attr.Role != "supplement" && !IsSupplement(f.Path) {
+		in := ResolveInput{Path: f.Path, PDFPath: f.PDFPath, Text: f.Text, Title: f.Title, Subject: f.Subject}
+		if f.PDFPath != "" {
+			in.LayoutPage = func() string {
+				text, _ := extract.LayoutPage(f.PDFPath)
+				return text
+			}
+		}
+		return r.verifyMain(in, hints)
+	}
+	// Supplement text often cites unrelated papers. Only use parent cues.
 	pathIDs := ExtractIDsFromPath(f.Path)
-	// Main articles may use PDF Info / opening text IDs. SI body text is reference-heavy.
-	localIDs := pathIDs
-	if !supplement {
-		localIDs = MergeIDs(ExtractIDs(f.Subject), ExtractIDs(frontMatter(f.Text)))
-		localIDs = MergeIDs(localIDs, pathIDs)
-	}
-	if !usefulTitle(hints.Title) && usefulTitle(f.Title) {
-		hints.Title = strings.TrimSpace(f.Title)
-	}
-	ids := MergeIDs(localIDs, hints.parentIdentifiers())
+	ids := MergeIDs(pathIDs, hints.parentIdentifiers())
 	if ids != (IDs{}) {
 		hit, err := r.lookupIDs(ids)
 		if err != nil {
@@ -185,12 +192,9 @@ func (r *Resolver) recordFromHints(f BatchFile, attr FileAttribution, hints sear
 		}
 		if hit.Title != "" {
 			pathOK := pathIDs != (IDs{}) && confirmsIDs(hit, pathIDs)
-			localOK := !supplement && localIDs != pathIDs && confirmsIDs(hit, localIDs)
-			titleOK := usefulTitle(hints.Title) && (titleKey(hints.Title) == titleKey(hit.Title) ||
-				strings.Contains(titleKey(hit.Title), titleKey(hints.Title)) ||
-				strings.Contains(titleKey(hints.Title), titleKey(hit.Title)))
-			if pathOK || localOK || hints.matches(hit) || titleOK {
-				if !pathOK && !localOK {
+			titleOK := usefulTitle(hints.Title) && titleKey(hints.Title) == titleKey(hit.Title)
+			if pathOK || titleOK {
+				if !pathOK {
 					hit.Source += "+ai-id"
 				}
 				return hit
@@ -210,13 +214,7 @@ func (r *Resolver) recordFromHints(f BatchFile, attr FileAttribution, hints sear
 	if usefulTitle(hints.Title) {
 		rec.Title = hints.Title
 	}
-	if ids := hints.parentIdentifiers(); ids != (IDs{}) {
-		rec.DOI, rec.PMID, rec.PMCID = ids.DOI, ids.PMID, ids.PMCID
-	} else if pathIDs != (IDs{}) {
-		rec.DOI, rec.PMID, rec.PMCID = pathIDs.DOI, pathIDs.PMID, pathIDs.PMCID
-	} else if !supplement && localIDs != (IDs{}) {
-		rec.DOI, rec.PMID, rec.PMCID = localIDs.DOI, localIDs.PMID, localIDs.PMCID
-	}
+	rec.DOI, rec.PMID, rec.PMCID = ids.DOI, ids.PMID, ids.PMCID
 	return rec
 }
 
@@ -338,9 +336,7 @@ func (c *OpenAIClient) completeFiles(instructions, userText string, files []Batc
 			name = filepath.Base(f.Path)
 		}
 		if f.PDFPath != "" {
-			upload, cleanup, _ := preparePDF(f.PDFPath, client.PDFPages)
-			id, err := client.uploadPDF(upload)
-			cleanup()
+			id, err := client.uploadPDF(f.PDFPath)
 			if err != nil {
 				return "", fmt.Errorf("%s: %w", name, err)
 			}
@@ -355,12 +351,9 @@ func (c *OpenAIClient) completeFiles(instructions, userText string, files []Batc
 			)
 			continue
 		}
-		text := strings.TrimSpace(f.Text)
+		text := frontMatter(f.Text)
 		if text == "" {
 			text = "(no extractable text)"
-		}
-		if len([]rune(text)) > 8000 {
-			text = string([]rune(text)[:8000])
 		}
 		content = append(content, map[string]string{
 			"type": "input_text",
@@ -369,8 +362,4 @@ func (c *OpenAIClient) completeFiles(instructions, userText string, files []Batc
 	}
 	content = append(content, map[string]string{"type": "input_text", "text": userText})
 	return client.completeJSON(instructions, content)
-}
-
-func BaseNameID(i int, path string) string {
-	return fmt.Sprintf("f%d", i+1)
 }

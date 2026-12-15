@@ -70,12 +70,9 @@
         <label><span data-en="Interface language">界面语言</span><select id="language"><option value="" data-en="System default">跟随系统</option><option value="zh-CN">中文</option><option value="en">English</option></select></label>
         <h2 class="subhead" data-en="File processing">文件处理</h2>
         <label><span data-en="AI PDF range">AI 上传 PDF 范围</span>
-          <select id="pdfUploadPages">
-            <option value="0" data-en="Full document">全文</option>
-            <option value="5" data-en="First 5 pages">仅前 5 页</option>
-          </select>
+          <input id="pdfUploadPages" type="number" min="0" max="50" step="1" required>
         </label>
-        <small data-en="Full document is more accurate for complex layouts. First 5 pages uses fewer tokens.">全文更利于复杂版面和附件归属；前 5 页更省 token。</small>
+        <small data-en="0 sends the full PDF. Enter 1–50 to send only the first pages. If trimming fails, the file stays queued.">0 表示全文。填 1–50 只上传前几页，例如填 5 只发前 5 页。裁剪失败时文件留在队列中。</small>
         <div class="row"><label><span data-en="Stable window (ms)">写稳等待（毫秒）</span><input id="stableWait" type="number" min="60000" step="1" required></label><label><span data-en="Poll interval (ms)">检测间隔（毫秒）</span><input id="stablePoll" type="number" min="1" step="1" required></label></div>
         <div class="row"><label><span data-en="Wait timeout (ms)">等待上限（毫秒）</span><input id="stableTimeout" type="number" min="1" step="1" required></label><label><span data-en="Queue capacity">队列上限</span><input id="maxQueue" type="number" min="1" step="1" required></label></div>
         <label><span data-en="Index match window (days)">索引匹配天数</span><input id="retention" type="number" min="0" step="1" required></label>
@@ -115,7 +112,7 @@
             </div>
             <div>
               <dt><span data-en="Send to model">发送内容</span> <code>system.pdfUploadPages</code></dt>
-              <dd data-en="0 uploads the full PDF. 5 uploads a temporary PDF with only the first five pages. DOCX uses up to 3,000 opening characters.">0 上传完整 PDF；5 只上传临时裁切的前 5 页。DOCX 使用开头最多 3,000 字。</dd>
+              <dd data-en="0 sends the full PDF. 1–50 limits the number of leading pages. DOCX sends up to 3,000 characters. For matching, models receive the batch and up to 40 recent verified records, including titles, identifiers, filenames and matching keys.">0 上传完整 PDF，1–50 限制上传页数。DOCX 最多发送开头 3,000 字。为匹配附件，模型还会收到同批文件及最近最多 40 条已核验入库记录的规范化题名、标识符、文件名及匹配字段。</dd>
             </div>
             <div>
               <dt><span data-en="Model timeout (seconds)">模型超时（秒）</span> <code>ai.profiles[].timeoutSec</code></dt>
@@ -128,7 +125,7 @@
           <dl>
             <div>
               <dt><span data-en="Zotero local API URL">Zotero 本地 API 地址</span> <code>zotero.localApiUrl</code></dt>
-              <dd data-en="The app writes items and attachments to the Zotero instance at this local address. The default is http://127.0.0.1:23119/api. Restart pdf-watcher after saving a new address.">程序通过此地址向本机 Zotero 写入条目和附件。默认地址是 http://127.0.0.1:23119/api。修改并保存后需重启 pdf-watcher。</dd>
+              <dd data-en="The app writes items and attachments to the Zotero instance at this local address. The default is http://127.0.0.1:23119/api. The new address takes effect automatically.">程序通过此地址向本机 Zotero 写入条目和附件。默认地址是 http://127.0.0.1:23119/api。保存后自动更新连接。</dd>
             </div>
             <div>
               <dt><span data-en="Default collection ID">默认文集 ID</span> <code>zotero.defaultCollectionId</code></dt>
@@ -153,7 +150,7 @@
           <dl>
             <div>
               <dt><span data-en="Folder path and watch switch">目录路径与启用监听</span> <code>watchDirs[].path</code> <code>watchDirs[].enable</code></dt>
-              <dd data-en="Enter the path of a folder with full local copies, such as a standard Nutstore sync folder. The app watches PDF and DOCX files directly in that folder. Pausing keeps the folder configured. Resuming processes new file events.">填写本机已有完整文件的目录路径，例如坚果云标准同步文件夹。程序监听该目录本层的 PDF 和 DOCX。暂停后，该目录的配置会保留，恢复时从新的文件事件开始处理。</dd>
+              <dd data-en="Enter the path of a folder with full local copies, such as a standard Nutstore sync folder. The app watches PDF, DOCX and ZIP files directly in that folder. Pausing keeps the folder configured. Resuming also releases earlier queued tasks.">填写本机已有完整文件的目录路径，例如坚果云标准同步文件夹。程序监听该目录本层的 PDF、DOCX 和 ZIP。暂停后，该目录的配置会保留，恢复时继续处理暂停前已排队的任务。</dd>
             </div>
             <div>
               <dt><span data-en="Ignored names">忽略名称</span> <code>watchDirs[].ignoreNames</code></dt>
@@ -188,7 +185,7 @@
             </div>
             <div>
               <dt><span data-en="Queue capacity">队列上限</span> <code>system.maxQueue</code></dt>
-              <dd data-en="The default queue limit is 200 waiting tasks, with up to two tasks running at once. While Zotero is offline, pending tasks stay in memory. A full queue skips and logs new tasks. After a restart, pending files need a new file event.">默认最多排队 200 个任务，同时最多处理 2 个。Zotero 离线时，待处理任务暂存在内存中，队列满后，新任务会被跳过并记日志。重启后需要重新触发未处理文件。</dd>
+              <dd data-en="The default capacity is 200. Queued tasks waiting for Zotero, model setup or a retry survive restart in SQLite. When the waiting queue is full, new tasks are skipped and logged.">队列上限默认为 200。等待 Zotero、模型配置或重试的任务保存在 SQLite，重启后继续处理。等待队列已满时会跳过新任务并记录日志。</dd>
             </div>
             <div>
               <dt><span data-en="Index match window (days)">索引匹配天数</span> <code>index.retentionDays</code></dt>

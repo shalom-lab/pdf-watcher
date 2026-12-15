@@ -62,7 +62,7 @@ func TestResolveBatchAttributionThenCatalog(t *testing.T) {
 		return reply(`{"message":` + work + `}`), nil
 	})}
 	r := Resolver{Models: []*OpenAIClient{ai}, Crossref: cr}
-	results, err := r.ResolveBatch([]BatchFile{
+	results, err := r.Identify([]BatchFile{
 		{ID: "f1", Path: `C:\x\paper.pdf`, Name: "paper.pdf", Text: title + "\nA. Winter"},
 		{ID: "f2", Path: `C:\x\paper-mmc1.pdf`, Name: "paper-mmc1.pdf", Text: "Supplementary Figure 1"},
 	}, []KnownEntry{{Title: title, DOI: doi, FileName: "old.pdf"}})
@@ -77,6 +77,26 @@ func TestResolveBatchAttributionThenCatalog(t *testing.T) {
 	}
 	if !results[1].Supplement || results[1].Record.DOI != doi {
 		t.Fatalf("supplement %+v", results[1])
+	}
+}
+
+func TestDocumentUploadBoundaries(t *testing.T) {
+	ai := NewOpenAI("https://model.invalid/responses", "test", "test", 1)
+	ai.PDFPages = 1
+	calls := 0
+	ai.HTTP.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		calls++
+		b, err := io.ReadAll(req.Body)
+		if err != nil || strings.Count(string(b), "文") != 3000 || strings.Contains(string(b), "private") {
+			t.Errorf("unexpected document upload: bytes=%d err=%v", len(b), err)
+		}
+		return modelResponse("{}"), nil
+	})
+	if _, err := ai.completeFiles("test", "test", []BatchFile{{Name: "a.docx", Text: strings.Repeat("文", 3000) + "private"}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ai.completeFiles("test", "test", []BatchFile{{PDFPath: "missing.pdf"}}, 0); err == nil || calls != 1 {
+		t.Fatalf("expected no request after failed trim, calls=%d err=%v", calls, err)
 	}
 }
 

@@ -8,6 +8,24 @@ import (
 	"time"
 )
 
+func TestWaitReadyLongPollAndTemporaryLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "paper.pdf")
+	if err := os.WriteFile(path, []byte("paper"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tries := 0
+	err := WaitReady(path, Options{Wait: 40 * time.Millisecond, Poll: 60 * time.Millisecond, Timeout: 150 * time.Millisecond, Exclusive: func(string) error {
+		tries++
+		if tries == 1 {
+			return os.ErrPermission
+		}
+		return nil
+	}})
+	if err != nil || tries != 2 {
+		t.Fatalf("tries=%d err=%v", tries, err)
+	}
+}
+
 func TestWaitReadyTimeout(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "growing.pdf")

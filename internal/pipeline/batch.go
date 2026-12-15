@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"pdf-watcher/internal/index"
 	"pdf-watcher/internal/meta"
 	"pdf-watcher/internal/responses"
+	"pdf-watcher/internal/zotero"
 )
 
 const (
@@ -39,25 +41,17 @@ func (p *Pipeline) batchOffer(item prepared) {
 	if key == "" {
 		key = filepath.Dir(item.Path)
 	}
-	p.ensureBatch()
+	key = item.ServerID + "|" + key
 	p.batchMu.Lock()
 	defer p.batchMu.Unlock()
-	p.batching.Store(item.Path, struct{}{})
 	b := p.batches[key]
 	if b == nil {
 		b = &batchBucket{firstAt: time.Now()}
 		p.batches[key] = b
 	}
-	for i, existing := range b.items {
-		if existing.Path == item.Path {
-			b.items[i] = item
-			p.resetBatchTimer(key, b)
-			return
-		}
-	}
 	b.items = append(b.items, item)
 	if len(b.items) >= batchMaxFiles || time.Since(b.firstAt) >= batchMaxWait {
-		items := append([]prepared(nil), b.items...)
+		items := b.items
 		delete(p.batches, key)
 		if b.timer != nil {
 			b.timer.Stop()
@@ -77,24 +71,19 @@ func (p *Pipeline) resetBatchTimer(key string, b *batchBucket) {
 	if remain := batchMaxWait - time.Since(b.firstAt); remain > 0 && remain < wait {
 		wait = remain
 	}
-	b.timer = time.AfterFunc(wait, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(wait, func() {
 		p.batchMu.Lock()
-		cur := p.batches[key]
-		if cur == nil {
+		if p.batches[key] != b || b.timer != timer {
 			p.batchMu.Unlock()
 			return
 		}
-		items := append([]prepared(nil), cur.items...)
+		items := b.items
 		delete(p.batches, key)
 		p.batchMu.Unlock()
 		p.runBatch(key, items)
 	})
-}
-
-func (p *Pipeline) ensureBatch() {
-	p.batchOnce.Do(func() {
-		p.batches = map[string]*batchBucket{}
-	})
+	b.timer = timer
 }
 
 func (p *Pipeline) runBatch(key string, items []prepared) {
@@ -103,16 +92,26 @@ func (p *Pipeline) runBatch(key string, items []prepared) {
 	}
 	defer func() {
 		for _, item := range items {
-			p.batching.Delete(item.Path)
+			p.finish(item.Job)
 		}
 	}()
 	p.Log.Infof("-", "batch", "flush watch=%s n=%d", key, len(items))
 	if err := p.identifyBatch(items); err != nil {
+		delay := retryDelayFor(err)
+		// Network/TLS failures usually hit every solo retry the same way; hold once and retry soon.
+		if len(items) == 1 || transientNetError(err) {
+			p.Log.Warn("-", "batch", fmt.Sprintf("%v; holding %d file(s) for retry in %s", err, len(items), delay))
+			for _, item := range items {
+				p.hold(item.Job, holdRetry, time.Now().Add(delay))
+			}
+			return
+		}
 		p.Log.Warn("-", "batch", err.Error()+"; retrying each file via Identify")
 		for _, item := range items {
 			if err := p.identifyBatch([]prepared{item}); err != nil {
-				p.Log.Error(item.Path, "batch", err.Error())
-				p.hold(item.Job, holdRetry, time.Now().Add(aiRetryDelay))
+				d := retryDelayFor(err)
+				p.Log.Error(item.Path, "batch", fmt.Sprintf("%v; retry in %s", err, d))
+				p.hold(item.Job, holdRetry, time.Now().Add(d))
 			}
 		}
 	}
@@ -120,10 +119,35 @@ func (p *Pipeline) runBatch(key string, items []prepared) {
 
 func (p *Pipeline) identifyBatch(items []prepared) error {
 	cfg := p.getCfg()
-	profiles := cfg.AI.ActiveProfiles()
-	if len(profiles) == 0 {
-		return fmt.Errorf("no AI profiles")
+	var eligible []prepared
+	for _, item := range items {
+		if keep, enabled := p.refreshJob(&item.Job, cfg); !enabled {
+			if keep {
+				p.hold(item.Job, holdRetry, time.Time{})
+			}
+			continue
+		}
+		if reason := p.waitReason(item.Job, cfg); reason != "" {
+			p.hold(item.Job, reason, time.Time{})
+			continue
+		}
+		if _, err := p.Zotero.ForServer(item.ServerID); err != nil {
+			p.hold(item.Job, holdZotero, time.Time{})
+			continue
+		}
+		hash, err := zotero.FileMD5(item.Path)
+		if err != nil || hash != item.Hash {
+			p.Log.Warn(item.Path, "batch", "source changed; checking again")
+			p.hold(item.Job, holdRetry, time.Now().Add(stableRetryDelay))
+			continue
+		}
+		eligible = append(eligible, item)
 	}
+	if len(eligible) == 0 {
+		return nil
+	}
+	items = eligible
+	profiles := cfg.AI.ActiveProfiles()
 	serverID := items[0].ServerID
 	knownRows, err := p.Index.RecentVerified(serverID, 40)
 	if err != nil {
@@ -141,7 +165,7 @@ func (p *Pipeline) identifyBatch(items []prepared) error {
 	for i, item := range items {
 		byPath[item.Path] = item
 		f := meta.BatchFile{
-			ID: meta.BaseNameID(i, item.Path), Path: item.Path, Name: filepath.Base(item.Path),
+			ID: fmt.Sprintf("f%d", i+1), Path: item.Path, Name: filepath.Base(item.Path),
 			Text: item.Text, Title: item.Title, Subject: item.Subject,
 		}
 		if strings.EqualFold(filepath.Ext(item.Path), ".pdf") {
@@ -176,8 +200,9 @@ func (p *Pipeline) identifyBatch(items []prepared) error {
 			if result.Supplement {
 				rec = meta.ReviewPlaceholder(result.Path, meta.NoMatch)
 			} else {
-				p.Log.Warn(result.Path, "ai", rec.Warn+"; retrying later")
-				p.hold(item.Job, holdRetry, time.Now().Add(aiRetryDelay))
+				delay := retryDelayFor(errors.New(rec.Warn))
+				p.Log.Warn(result.Path, "ai", fmt.Sprintf("%s; retry in %s", rec.Warn, delay))
+				p.hold(item.Job, holdRetry, time.Now().Add(delay))
 				continue
 			}
 		}
@@ -196,8 +221,19 @@ func (p *Pipeline) identifyBatch(items []prepared) error {
 			p.Log.Warn(result.Path, "meta", rec.Warn)
 		}
 		p.Log.Infof(result.Path, "meta", "batch role=%s group=%s source=%s title=%q doi=%s", result.Role, result.Group, rec.Source, rec.Title, rec.DOI)
-		if err := p.stageReview(r, cfg.System.AutoVerified); err != nil {
+		latest := p.getCfg()
+		if keep, enabled := p.refreshJob(&item.Job, latest); !enabled {
+			if keep {
+				p.hold(item.Job, holdRetry, time.Time{})
+			}
+			continue
+		}
+		r.CollectionID = item.CollectionID
+		if err := p.stageReview(r, cfg.System.AutoVerified && latest.System.AutoVerified); err != nil {
 			p.Log.Error(result.Path, "review", err.Error())
+			if pending, checkErr := p.Index.PendingFile(item.ServerID, item.Hash); checkErr != nil || pending == nil {
+				p.hold(item.Job, holdRetry, time.Now().Add(aiRetryDelay))
+			}
 		}
 	}
 	for _, item := range items {

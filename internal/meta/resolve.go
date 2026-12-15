@@ -139,17 +139,10 @@ func (r *Resolver) Resolve(in ResolveInput) Record {
 	return results[0].Record
 }
 
-// ResolveFull is the legacy single-document corroboration path kept for recognition tests.
-// Production recognition goes through Identify (via Resolve or pipeline identifyBatch).
-func (r *Resolver) ResolveFull(in ResolveInput) Record {
+// verifyMain checks catalogue evidence for the main paper in any batch.
+func (r *Resolver) verifyMain(in ResolveInput, hints searchHints) Record {
 	doc := newDocContext(in)
-	hints, hasPage, aiErr := r.modelHints(in, doc.front)
-	if aiErr != nil {
-		return reviewRecord(in.Path, WarnAIFailedPrefix+" "+aiErr.Error())
-	}
-	if hints == (searchHints{}) {
-		return reviewRecord(in.Path, WarnAIEmpty)
-	}
+	hasPage := in.PDFPath != ""
 	modelSupports := func(rec Record) bool {
 		if rec.Title == "" {
 			return false
@@ -158,7 +151,8 @@ func (r *Resolver) ResolveFull(in ResolveInput) Record {
 			return true
 		}
 		candidate := hints.identifiers(doc.front, hasPage)
-		return candidate != (IDs{}) && confirmsIDs(rec, candidate)
+		return (candidate != (IDs{}) && confirmsIDs(rec, candidate)) ||
+			(doc.ids != (IDs{}) && confirmsIDs(rec, doc.ids) && !usefulTitle(hints.Title))
 	}
 
 	rec, err := r.lookupIDs(doc.ids)
@@ -220,8 +214,11 @@ func (r *Resolver) corroborateWithAIHints(doc *docContext, hints searchHints, ha
 	if hints == (searchHints{}) {
 		return Record{}, false, nil
 	}
-	visual := hasPage && usefulTitle(hints.Title) && strings.TrimSpace(hints.FirstAuthorLastName) != ""
-	candidate := hints.identifiers(doc.front, visual)
+	hasCitation := usefulTitle(hints.Title) && strings.TrimSpace(hints.FirstAuthorLastName) != ""
+	visual := hasPage && hasCitation
+	// A model-only DOI is a search hint. Require matching title and author
+	// when the identifier is absent from the document text.
+	candidate := hints.identifiers(doc.front, hasCitation)
 	if candidate != (IDs{}) {
 		candidate = MergeIDs(candidate, doc.ids)
 		hit := rec
@@ -232,17 +229,20 @@ func (r *Resolver) corroborateWithAIHints(doc *docContext, hints searchHints, ha
 		if err != nil {
 			return Record{}, false, err
 		}
-		if confirmsIDs(hit, doc.ids) && (doc.supported(hit) || (visual && hints.matches(hit))) {
+		localMatch := doc.supported(hit) && (hints.identifiers(doc.front, false) != (IDs{}) ||
+			(hints.matches(hit) && authorInHeader(hit, doc.front)))
+		if confirmsIDs(hit, doc.ids) && (localMatch || (visual && hints.matches(hit))) {
 			hit.Source += "+ai-id"
 			return hit, true, nil
 		}
 	}
-	if usefulTitle(hints.Title) && hints.FirstAuthorLastName != "" {
+	if hasCitation {
 		hit, err := r.lookupTitle(hints.Title)
 		if err != nil {
 			return Record{}, false, err
 		}
-		if hints.matches(hit) && confirmsIDs(hit, doc.ids) && confirmsIDs(hit, candidate) {
+		if hints.matches(hit) && confirmsIDs(hit, doc.ids) && confirmsIDs(hit, candidate) &&
+			(visual || (doc.supported(hit) && authorInHeader(hit, doc.front))) {
 			return hit, true, nil
 		}
 	}
@@ -273,33 +273,6 @@ func (r *Resolver) corroborateByTitleHints(doc *docContext, hints searchHints, m
 		}
 	}
 	return Record{}, false, nil
-}
-
-// Try each configured model once. A valid reply ends failover. Conflicting
-// catalogue evidence is handled by the resolver, never by polling more models.
-func (r *Resolver) modelHints(in ResolveInput, front string) (searchHints, bool, error) {
-	if len(r.Models) == 0 {
-		return searchHints{}, false, errors.New("configure an AI model and API key")
-	}
-	if in.PDFPath == "" && front == "" {
-		return searchHints{}, false, errors.New("no text available for AI identification")
-	}
-	var lastErr error
-	for _, model := range r.Models {
-		hints, err := model.searchHints(front, in.PDFPath)
-		if err == nil {
-			if hints.Title != "" || hints.IDs != (IDs{}) {
-				return hints, in.PDFPath != "", nil
-			}
-			lastErr = nil
-			continue
-		}
-		lastErr = err
-		if r.OnModelError != nil {
-			r.OnModelError(model.Model, err)
-		}
-	}
-	return searchHints{}, false, lastErr
 }
 
 func authorInHeader(rec Record, front string) bool {

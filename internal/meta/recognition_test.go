@@ -34,7 +34,7 @@ func TestHintsRetrieveCatalogueTitle(t *testing.T) {
 		if strings.Contains(string(b), "TailMarker") {
 			t.Fatal("sent references to AI")
 		}
-		hints := `{"title":"a precise title about a collection of observations","DOI":"10.9999/invented","date":"2099"}`
+		hints := `{"files":[{"id":"f1","title":"a precise title about a collection of observations","DOI":"10.9999/invented","date":"2099"}]}`
 		return modelResponse(hints), nil
 	})}
 	cr := NewCrossref()
@@ -45,7 +45,7 @@ func TestHintsRetrieveCatalogueTitle(t *testing.T) {
 		return reply(`{"message":{"items":[{"title":["Unrelated search result"]},{"title":["` + title + `"],"DOI":"10.1234/verified","author":[{"family":"Winter"}],"issued":{"date-parts":[[2016]]}}]}}`), nil
 	})}
 	r := Resolver{Models: []*OpenAIClient{ai}, Crossref: cr}
-	rec := r.ResolveFull(ResolveInput{Path: "263.pdf", Text: "", LayoutPage: func() string { return front + "\nReferences\nTailMarker 10.1234/other" }})
+	rec := r.Resolve(ResolveInput{Path: "263.pdf", Text: "", LayoutPage: func() string { return front + "\nReferences\nTailMarker 10.1234/other" }})
 	if rec.Title != title || rec.DOI != "10.1234/verified" || rec.Date != "2016" || rec.Source != "crossref" || aiCalls != 1 {
 		t.Fatalf("unexpected %+v, aiCalls=%d", rec, aiCalls)
 	}
@@ -69,7 +69,7 @@ func TestModelFailoverStopsAtFirstValidHints(t *testing.T) {
 			case "no-hints":
 				return modelResponse("{}"), nil
 			case "available":
-				return modelResponse(`{"title":"` + title + `","date":"2099"}`), nil
+				return modelResponse(`{"files":[{"id":"f1","title":"` + title + `","date":"2099"}]}`), nil
 			default:
 				t.Fatal("continued after successful model")
 				return nil, nil
@@ -82,12 +82,12 @@ func TestModelFailoverStopsAtFirstValidHints(t *testing.T) {
 		return reply(`{"message":{"items":[{"title":["` + title + `"],"DOI":"10.1234/verified","author":[{"family":"Winter"}],"issued":{"date-parts":[[2016]]}}]}}`), nil
 	})
 	in := ResolveInput{Path: "1.pdf", Text: title + "\nA. Winter"}
-	record := r.ResolveFull(in)
+	record := r.Resolve(in)
 	if strings.Join(calls, ",") != "rate-limited,invalid-json,no-hints,available" || record.Source != "crossref" || record.Date != "2016" {
 		t.Fatalf("order %v, record %+v", calls, record)
 	}
 	r.Models, r.Crossref, calls = r.Models[:2], nil, nil
-	record = r.ResolveFull(in)
+	record = r.Resolve(in)
 	if len(calls) != 2 || record.Source != "unverified" || record.DOI != "" {
 		t.Fatal("unexpected exhaustion result")
 	}
@@ -101,8 +101,12 @@ func TestWrongArticleRemainsUnverified(t *testing.T) {
 		}
 		return reply(`{"message":{"title":["The referenced study in another field"],"DOI":"10.1234/other"}}`), nil
 	})}
-	r := Resolver{Crossref: cr}
-	rec := r.ResolveFull(ResolveInput{Path: "263.pdf", Text: "Current investigation in a different topic\nPrior study DOI 10.1234/other"})
+	ai := NewOpenAI("https://model.invalid", "test", "test", 1)
+	ai.HTTP.Transport = roundTrip(func(*http.Request) (*http.Response, error) {
+		return modelResponse(`{"files":[{"id":"f1","DOI":"10.1234/other","title":"Current investigation in a different topic"}]}`), nil
+	})
+	r := Resolver{Crossref: cr, Models: []*OpenAIClient{ai}}
+	rec := r.Resolve(ResolveInput{Path: "263.pdf", Text: "Current investigation in a different topic\nPrior study DOI 10.1234/other"})
 	if rec.Source != "unverified" || rec.DOI != "" || rec.PMID != "" || !strings.Contains(rec.Title, "待核验") {
 		t.Fatalf("%+v", rec)
 	}
@@ -175,16 +179,16 @@ func TestOriginalPDFUploadAndVerifiedCatalogue(t *testing.T) {
 					}
 					Instructions string
 				}
-				if err := json.NewDecoder(req.Body).Decode(&body); err != nil || len(body.Input) != 1 || body.Input[0].Role != "user" || body.Instructions != openaiHintPrompt || req.URL.String() != tc.endpoint {
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil || len(body.Input) != 1 || body.Input[0].Role != "user" || body.Instructions != batchCatalogPrompt || req.URL.String() != tc.endpoint {
 					t.Fatalf("unexpected model request: %v", err)
 				}
 				parts := body.Input[0].Content
-				if len(parts) != 2 || parts[0]["file_id"] != "file-example" || parts[0]["type"] != "input_file" {
+				if len(parts) != 3 || parts[0]["file_id"] != "file-example" || parts[0]["type"] != "input_file" {
 					t.Fatal("expected uploaded PDF")
 				}
 
-				hints, _ := json.Marshal(map[string]string{"title": title, "DOI": doi, "firstAuthorLastName": tc.family, "date": "2099"})
-				return modelResponse(string(hints)), nil
+				hints, _ := json.Marshal(map[string]string{"id": "f1", "title": title, "DOI": doi, "firstAuthorLastName": tc.family, "date": "2099"})
+				return modelResponse(`{"files":[` + string(hints) + `]}`), nil
 			})
 			cr := NewCrossref()
 			cr.HTTP.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
@@ -195,7 +199,7 @@ func TestOriginalPDFUploadAndVerifiedCatalogue(t *testing.T) {
 				return reply(`{"message":` + work + `}`), nil
 			})
 			r := Resolver{Models: []*OpenAIClient{ai}, Crossref: cr}
-			rec := r.ResolveFull(ResolveInput{Path: path, PDFPath: path})
+			rec := r.Resolve(ResolveInput{Path: path, PDFPath: path})
 			if len(actions) != 3 || !strings.HasSuffix(actions[2], "/files/file-example") {
 				t.Fatalf("unexpected calls %v", actions)
 			}
@@ -219,8 +223,12 @@ func TestTitleSearchCannotOverrideDocumentDOI(t *testing.T) {
 		}
 		return reply(`{"message":{}}`), nil
 	})
-	r := Resolver{Crossref: cr}
-	rec := r.ResolveFull(ResolveInput{Path: "01.pdf", Title: title, Text: title + "\nA. Smith\nDOI 10.1234/version"})
+	ai := NewOpenAI("https://model.invalid", "test", "test", 1)
+	ai.HTTP.Transport = roundTrip(func(*http.Request) (*http.Response, error) {
+		return modelResponse(`{"files":[{"id":"f1","title":"` + title + `","firstAuthorLastName":"Smith"}]}`), nil
+	})
+	r := Resolver{Crossref: cr, Models: []*OpenAIClient{ai}}
+	rec := r.Resolve(ResolveInput{Path: "01.pdf", Title: title, Text: title + "\nA. Smith\nDOI 10.1234/version"})
 	if rec.Source != "unverified" || rec.DOI != "" {
 		t.Fatalf("accepted conflicting DOI: %+v", rec)
 	}

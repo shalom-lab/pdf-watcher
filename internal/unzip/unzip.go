@@ -25,11 +25,16 @@ func Extract(zipPath, destDir string) ([]string, error) {
 		return nil, fmt.Errorf("open zip: %w", err)
 	}
 	defer zr.Close()
+	root, err := os.OpenRoot(destDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
 
 	var written []string
 	for _, zf := range zr.File {
 		name := strings.ReplaceAll(zf.Name, "\\", "/")
-		if name == "" || strings.HasSuffix(name, "/") {
+		if !zf.Mode().IsRegular() || name == "" || strings.HasSuffix(name, "/") {
 			continue
 		}
 		if junkZipEntry(name) {
@@ -39,14 +44,14 @@ func Extract(zipPath, destDir string) ([]string, error) {
 		if !filepath.IsLocal(rel) {
 			continue
 		}
-		target := filepath.Join(destDir, rel)
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if err := root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
 			return written, err
 		}
-		if err := writeFile(zf, target); err != nil {
+		target, err := writeFile(root, zf, rel)
+		if err != nil {
 			return written, err
 		}
-		written = append(written, target)
+		written = append(written, filepath.Join(destDir, target))
 	}
 	return written, nil
 }
@@ -67,19 +72,32 @@ func junkZipEntry(name string) bool {
 	return false
 }
 
-func writeFile(zf *zip.File, dest string) error {
+func writeFile(root *os.Root, zf *zip.File, name string) (string, error) {
 	rc, err := zf.Open()
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer rc.Close()
 
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
+	ext := filepath.Ext(name)
+	dest := name
+	for n := 2; ; n++ {
+		out, err := root.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if os.IsExist(err) {
+			dest = fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(name, ext), n, ext)
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		_, err = io.Copy(out, rc)
+		if closeErr := out.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			_ = root.Remove(dest)
+			return "", err
+		}
+		return dest, nil
 	}
-	defer out.Close()
-
-	_, err = io.Copy(out, rc)
-	return err
 }

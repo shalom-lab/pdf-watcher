@@ -309,7 +309,7 @@ async function load() {
   el("stablePoll").value = saved.System.StablePollMs;
   el("stableTimeout").value = saved.System.StableTimeoutMs;
   el("maxQueue").value = saved.System.MaxQueue;
-  el("pdfUploadPages").value = String(saved.System.PDFUploadPages === 5 ? 5 : 0);
+  el("pdfUploadPages").value = saved.System.PDFUploadPages;
   el("retention").value = saved.Index.RetentionDays;
   el("logRetention").value = saved.System.LogRetentionDays;
   el("folderList").replaceChildren();

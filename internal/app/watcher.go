@@ -70,7 +70,8 @@ func (h *WatcherHub) loop(w *fsnotify.Watcher) {
 			if !ok {
 				return
 			}
-			if ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Rename) == 0 {
+			// Rename names the old path. The destination arrives as Create.
+			if ev.Op&(fsnotify.Create|fsnotify.Write) == 0 {
 				continue
 			}
 			path := ev.Name
@@ -78,6 +79,10 @@ func (h *WatcherHub) loop(w *fsnotify.Watcher) {
 				continue
 			}
 			h.mu.Lock()
+			if h.w != w {
+				h.mu.Unlock()
+				return
+			}
 			watchAbs, dirCfg, ok := h.matchDir(path)
 			h.mu.Unlock()
 			if !ok {
@@ -112,10 +117,12 @@ func (h *WatcherHub) matchDir(path string) (watchAbs string, d config.WatchDir, 
 
 func (h *WatcherHub) Close() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.w != nil {
-		_ = h.w.Close()
-		h.w = nil
+	w := h.w
+	h.w = nil
+	clear(h.dirs)
+	h.mu.Unlock()
+	if w != nil {
+		_ = w.Close()
 	}
 }
 

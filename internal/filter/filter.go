@@ -5,19 +5,6 @@ import (
 	"strings"
 )
 
-var tempExts = map[string]struct{}{
-	".tmp": {}, ".part": {}, ".crdownload": {}, ".download": {},
-	".ds_store": {}, ".swp": {}, ".lock": {}, ".$$$": {},
-}
-
-var documentExts = map[string]struct{}{
-	".pdf": {}, ".docx": {},
-}
-
-var archiveExts = map[string]struct{}{
-	".zip": {},
-}
-
 var blacklistDirs = map[string]struct{}{
 	".nutstore": {}, "$recycle.bin": {}, "system volume information": {},
 }
@@ -36,14 +23,8 @@ func ShouldProcess(path string, extraIgnore []string) bool {
 	if strings.HasPrefix(base, "#") || strings.HasPrefix(base, "~$") {
 		return false
 	}
-	ext := strings.ToLower(filepath.Ext(base))
-	if _, ok := tempExts[ext]; ok {
+	if !IsAllowedExt(base) && !IsZip(base) {
 		return false
-	}
-	if _, ok := documentExts[ext]; !ok {
-		if _, ok := archiveExts[ext]; !ok {
-			return false
-		}
 	}
 	parts := splitPath(path)
 	for _, p := range parts {
@@ -55,7 +36,7 @@ func ShouldProcess(path string, extraIgnore []string) bool {
 			return false
 		}
 		if strings.Contains(p, "(冲突)") || strings.Contains(p, "冲突副本") ||
-			strings.Contains(strings.ToLower(p), "nsconflict") {
+			strings.Contains(pl, "nsconflict") {
 			return false
 		}
 		for _, ig := range extraIgnore {
@@ -69,14 +50,11 @@ func ShouldProcess(path string, extraIgnore []string) bool {
 
 func IsAllowedExt(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
-	_, ok := documentExts[ext]
-	return ok
+	return ext == ".pdf" || ext == ".docx"
 }
 
 func IsZip(path string) bool {
-	ext := strings.ToLower(filepath.Ext(path))
-	_, ok := archiveExts[ext]
-	return ok
+	return strings.EqualFold(filepath.Ext(path), ".zip")
 }
 
 func splitPath(path string) []string {

@@ -196,7 +196,14 @@ func parseConfig(data []byte) (Config, error) {
 		return Config{}, fmt.Errorf("parse settings: %w", err)
 	}
 	normalize(&cfg)
-	return cfg, cfg.AI.Validate()
+	return cfg, cfg.validate()
+}
+
+func (c Config) validate() error {
+	if c.System.PDFUploadPages < 0 || c.System.PDFUploadPages > 50 {
+		return fmt.Errorf("system.pdfUploadPages must be between 0 and 50")
+	}
+	return c.AI.Validate()
 }
 
 func (a AI) Validate() error {
@@ -249,12 +256,6 @@ func normalize(c *Config) {
 	}
 	if c.System.MaxQueue <= 0 {
 		c.System.MaxQueue = 200
-	}
-	if c.System.PDFUploadPages < 0 {
-		c.System.PDFUploadPages = 0
-	}
-	if c.System.PDFUploadPages > 50 {
-		c.System.PDFUploadPages = 50
 	}
 }
 
@@ -309,7 +310,7 @@ func (m *Manager) UpdateChecked(fn func(*Config) error) error {
 		return err
 	}
 	normalize(&next)
-	if err := next.AI.Validate(); err != nil {
+	if err := next.validate(); err != nil {
 		m.mu.Unlock()
 		return err
 	}

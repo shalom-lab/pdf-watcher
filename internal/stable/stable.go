@@ -36,9 +36,6 @@ func WaitReady(path string, opt Options) error {
 	stableSince := time.Time{}
 
 	for {
-		if time.Now().After(deadline) {
-			return ErrTimeout
-		}
 		fi, err := os.Stat(path)
 		if err != nil {
 			return err
@@ -48,25 +45,22 @@ func WaitReady(path string, opt Options) error {
 		}
 		size := fi.Size()
 		mod := fi.ModTime()
-		if size == lastSize && mod.Equal(lastMod) {
-			if stableSince.IsZero() {
-				stableSince = time.Now()
-			}
-			if time.Since(stableSince) >= opt.Wait {
-				if opt.Exclusive != nil {
-					if err := opt.Exclusive(path); err != nil {
-						stableSince = time.Time{}
-						time.Sleep(opt.Poll)
-						continue
-					}
-				}
+		now := time.Now()
+		if size != lastSize || !mod.Equal(lastMod) {
+			lastSize, lastMod, stableSince = size, mod, now
+		}
+		readyAt := stableSince.Add(opt.Wait)
+		sleep := opt.Poll
+		if now.Before(readyAt) {
+			sleep = min(sleep, readyAt.Sub(now))
+		} else if readyAt.Before(deadline) {
+			if opt.Exclusive == nil || opt.Exclusive(path) == nil {
 				return nil
 			}
-		} else {
-			lastSize = size
-			lastMod = mod
-			stableSince = time.Time{}
 		}
-		time.Sleep(opt.Poll)
+		if !now.Before(deadline) {
+			return ErrTimeout
+		}
+		time.Sleep(min(sleep, time.Until(deadline)))
 	}
 }

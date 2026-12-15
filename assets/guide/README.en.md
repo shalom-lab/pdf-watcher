@@ -12,7 +12,7 @@ Watch a local folder (e.g. Nutstore sync) for new **PDF / DOCX** files (and **ZI
 ## Everyday use
 
 1. Tray → **Add folder** (top-level only; subfolders are not watched)
-2. Drop or sync PDF/DOCX or ZIP into that folder. After a ZIP stabilizes, the program unpacks it into the same folder and then identifies the extracted PDF/DOCX files; the original ZIP is left in place. Identification begins after the size and modification time remain unchanged for one minute; another change restarts the wait.
+2. Drop or sync PDF/DOCX or ZIP into that folder. After a ZIP stabilizes, the program unpacks it into the same folder and then identifies the extracted PDF/DOCX files; the original ZIP stays in place. A numeric suffix preserves existing files with the same name. Identification begins after the size and modification time remain unchanged for one minute; another change restarts the wait.
 3. Select **View details** in the notification to check the destination collection and open the document or DOI. Choose **Confirm import** or **Attach to existing item**. Dismissed notifications remain available under **Pending review** in the tray after restart.
 4. Collections: **pdf-watcher → folder name** (if two watches share a basename, names become `parent/folder`)
 
@@ -32,9 +32,9 @@ Click the tray icon and open **Settings → AI models**. Choose **Add** to keep 
 
 Select your preferred entry, choose **Set as default**, then **Save settings**. Each document starts with that entry. A timeout, failed request or empty result moves to the next configuration in list order. Each is tried once. Disabled entries and entries without keys are skipped.
 
-Every document needs an enabled model with an API key. The app uploads the original PDF to the selected provider during recognition, before you confirm the Zotero import. DOCX sends up to 3,000 opening characters. Use a file-capable model (deepseek-flash for DeepSeek). Temporary uploads expire after one hour and the app requests deletion after use. **System → Automatically import verified records** applies to newly verified documents.
+Every document needs an enabled model with an API key. Recognition sends documents before you confirm the import. PDFs are sent in full by default. Enter 1–50 under System to send only the first pages. Failed trims are deferred. For supplement matching, the model also receives the batch and up to 40 recent verified import records from this library, including normalized titles, identifiers, filenames and matching keys. DOCX sends up to 3,000 opening characters. Use a file-capable model (deepseek-flash for DeepSeek). Temporary uploads expire after one hour and the app requests deletion after use. **System → Automatically import verified records** applies to newly verified documents.
 
-Use **Library** for the Zotero local API address, default collection and PubMed settings. Restart after changing the local address. Use **Folders** for paths, watch switches and ignored names. **System** includes language, autostart, file stability, queue capacity, index match window and log retention. Zero index days includes all indexed imports. The settings tabs use settings.yaml; the first launch creates it with default settings.
+Use **Library** for the Zotero local API address, default collection and PubMed settings. The new address takes effect automatically. Use **Folders** for paths, watch switches and ignored names. **System** includes language, autostart, file stability, queue capacity, index match window and log retention. Zero index days includes all indexed imports. The settings tabs use settings.yaml; the first launch creates it with default settings.
 
 **Logs** shows today's latest 200 entries and refreshes every 5 seconds while open. Use **Open folder** for complete daily files. Logs are kept for 30 days by default; set **Log retention (days)** to 0 to keep them indefinitely. Cleanup only removes old `YYYY-MM-DD.log` files from the logs folder.
 
@@ -61,7 +61,7 @@ Within the configured index match window, the app searches its own imports by DO
 ## FAQ
 
 **Zotero not installed / not running**  
-New files wait in a bounded in-memory queue until Zotero reconnects. Quitting pdf-watcher clears that queue. Files that have already reached **Pending review** are recorded in SQLite and can be reviewed after a restart.
+SQLite retains tasks waiting for Zotero, model configuration or a retry, along with **Pending review** records. They can resume after restart. Removing a folder or ignoring a file clears its queued tasks. Startup does not rescan folders.
 
 **Still “connected” after closing the window?**  
 Expected: if Zotero stays in the system tray, Local API (`127.0.0.1:23119`) is still up. Fully **Quit** Zotero from its tray icon; then pdf-watcher will show unavailable.
